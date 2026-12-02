@@ -1,5 +1,7 @@
 # Changelog
 
+# v0.0.7 (draft)
+
 # v0.0.6 (2026-12-02)
 - Twilio lines: provider rows of [com.blackbricksoftware.twiliosms](https://github.com/blackbricksoftware/civicrm-twilio-sms) are recognised alongside `org.civicrm.sms.twilio`, for line numbers and inbound tagging
 - `From=` is read the way that provider reads it (a repeated key's last value wins; an exact `From` beats other spellings); a sender with no digits is not a line number
