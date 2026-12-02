@@ -9,8 +9,8 @@ use Civi\Api4\Activity;
  * Sends one chat message and records it the way CiviCRM's own SMS send does.
  *
  * Why not CRM_Activity_BAO_Activity::sendSMSMessage()? It swallows provider
- * failures: the Twilio provider returns a PEAR_Error instead of throwing, so
- * core reports success on API rejects. A chat UI must surface real
+ * failures: some providers (org.civicrm.sms.twilio) return a PEAR_Error
+ * instead of throwing, so core reports success on API rejects. A chat UI must surface real
  * failures, so this talks to the provider directly and replicates the three
  * things core does around it — recipient resolution, provider params
  * (contact_id / parent_activity_id / To), and the target ActivityContact
@@ -66,7 +66,17 @@ class Sender {
 
     $this->guard($to);
 
-    $lineNumber = $line['numbers'][0] ?? NULL;
+    // Loaded before anything is recorded: it is asked which number the
+    // message leaves from, and a provider that cannot load fails the send.
+    $provider = NULL;
+    $providerError = NULL;
+    try {
+      $provider = \CRM_SMS_Provider::singleton(['provider_id' => $providerId]);
+    }
+    catch (\Throwable $e) {
+      $providerError = $e;
+    }
+    $lineNumber = self::fromNumber($provider, $line, $to);
     $subject = ts('SMS Chat via %1', [1 => $line['title']]);
 
     $parent = Activity::create(FALSE)
@@ -89,7 +99,9 @@ class Sender {
     }
     else {
       try {
-        $provider = \CRM_SMS_Provider::singleton(['provider_id' => $providerId]);
+        if ($provider === NULL) {
+          throw $providerError ?? new \CRM_Core_Exception(ts('The SMS provider for this line could not be loaded.'));
+        }
         $result = $provider->send($to, [
           'To' => $to,
           'contact_id' => $contactId,
@@ -109,18 +121,23 @@ class Sender {
         throw new \CRM_Core_Exception(ts('The SMS provider rejected the message: %1', [1 => $message]));
       }
       // The provider (Twilio at least) creates the per-recipient `SMS delivery`
-      // activity itself; providers that don't get one recorded here so the
-      // thread still shows the message.
-      $deliveryId = (int) (Activity::get(FALSE)
+      // activity itself, with the message id it returned as the result;
+      // providers that don't get one recorded here so the thread still shows
+      // the message.
+      $sid = is_string($result) && $result !== '' ? $result : NULL;
+      $find = Activity::get(FALSE)
         ->addSelect('id')
         ->addWhere('activity_type_id:name', '=', 'SMS delivery')
         ->addWhere('target_contact_id', 'CONTAINS', $contactId)
         ->addWhere('id', '>', $maxBefore)
         ->addOrderBy('id', 'DESC')
-        ->setLimit(1)
-        ->execute()->first()['id'] ?? 0);
+        ->setLimit(1);
+      if ($sid !== NULL) {
+        $find->addWhere('result', '=', $sid);
+      }
+      $deliveryId = (int) ($find->execute()->first()['id'] ?? 0);
       if (!$deliveryId) {
-        $deliveryId = $this->recordDelivery($contactId, $senderContactId, $text, NULL);
+        $deliveryId = $this->recordDelivery($contactId, $senderContactId, $text, $sid);
       }
     }
 
@@ -133,6 +150,29 @@ class Sender {
     }
 
     return $deliveryId;
+  }
+
+  /**
+   * The line number the message leaves from. A provider that can say
+   * (com_blackbricksoftware_twiliosms::fromNumberFor(): a recipient always
+   * gets the same number of a "|" pool) is asked; otherwise the line's first
+   * number, which is exact for a one-number line.
+   */
+  private static function fromNumber(?object $provider, array $line, string $to): ?string {
+    if ($provider !== NULL && method_exists($provider, 'fromNumberFor')) {
+      try {
+        $from = $provider->fromNumberFor($to);
+      }
+      catch (\Throwable $e) {
+        $from = NULL;
+      }
+      $from = is_string($from) ? Lines::normalize($from) : '';
+      if ($from !== '') {
+        return $from;
+      }
+      // NULL: a Messaging Service picks the sender.
+    }
+    return $line['numbers'][0] ?? NULL;
   }
 
   /**

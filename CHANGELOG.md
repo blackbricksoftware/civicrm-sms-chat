@@ -1,6 +1,13 @@
 # Changelog
 
-# v0.0.6 (draft)
+# v0.0.6 (2026-12-02)
+- Twilio lines: provider rows of [com.blackbricksoftware.twiliosms](https://github.com/blackbricksoftware/civicrm-twilio-sms) are recognised alongside `org.civicrm.sms.twilio`, for line numbers and inbound tagging
+- `From=` is read the way that provider reads it (a repeated key's last value wins; an exact `From` beats other spellings); a sender with no digits is not a line number
+- Chat messages on a line with several numbers are recorded with the number the provider sends from (`fromNumberFor()`), not the line's first number
+- The provider's `SMS delivery` activity is matched by the message id the provider returns
+- The SMS provider is loaded before the message is recorded; a provider that cannot be loaded fails the send with its error and leaves no record
+- Inbound preamble: the message text is escaped and keeps its line breaks, so text such as `I <3 you` shows as sent
+- README: Twilio section (several numbers per line, Messaging Service rows, allowed recipients in both extensions); DESIGN.md brought up to date
 
 # v0.0.5 (2026-08-25)
 - Switching the line filter clears the thread immediately and shows "Loading…" until the new view arrives

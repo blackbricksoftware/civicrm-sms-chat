@@ -39,7 +39,8 @@ final class Lines {
       $lines[(int) $provider['id']] = [
         'id' => (int) $provider['id'],
         'title' => (string) $provider['title'],
-        'numbers' => array_map([self::class, 'normalize'], $numbers),
+        // A sender with no digits (an alphanumeric sender ID) is not a line number.
+        'numbers' => array_values(array_filter(array_map([self::class, 'normalize'], $numbers), fn(string $n): bool => $n !== '')),
         'isDefault' => (bool) $provider['is_default'],
       ];
     }

@@ -70,10 +70,14 @@ class InboundLineTaggerSubscriber implements EventSubscriberInterface {
     self::$pending = ['to' => $numbers['to'] ?? NULL, 'from' => $numbers['from'] ?? NULL];
 
     if ($this->config->detailsPreamble()) {
-      $from = htmlspecialchars((string) (self::$pending['from'] ?? ''), ENT_QUOTES, 'UTF-8');
-      $to = htmlspecialchars((string) (self::$pending['to'] ?? ''), ENT_QUOTES, 'UTF-8');
-      // Same shape Conversation::parseDetails() strips back out.
-      $message->body = "<p>From: {$from}<br />To: {$to}</p><hr /><p>" . $message->body . '</p>';
+      $escape = static fn($value): string => htmlspecialchars((string) $value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+      $from = $escape(self::$pending['from'] ?? '');
+      $to = $escape(self::$pending['to'] ?? '');
+      // The body is text: escaped, so "I <3 you" survives
+      // Conversation::parseDetails() (same shape it strips back out), with
+      // line breaks as <br />.
+      $body = str_replace(["\r\n", "\r", "\n"], '<br />', $escape($message->body));
+      $message->body = "<p>From: {$from}<br />To: {$to}</p><hr /><p>" . $body . '</p>';
     }
   }
 

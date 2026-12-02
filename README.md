@@ -31,8 +31,23 @@ research notes, and build plan.
 ## Requirements
 
 - CiviCRM 6.10+ (PHP 8.1+)
-- A configured SMS provider (e.g. org.civicrm.sms.twilio) for sending;
-  the tab works read-only without one
+- A configured SMS provider for sending; the tab works read-only without one
+
+## Twilio
+
+Twilio rows from [com.blackbricksoftware.twiliosms](https://github.com/blackbricksoftware/civicrm-twilio-sms)
+or `org.civicrm.sms.twilio` are lines out of the box:
+
+- A line's numbers come from the row's `From=` API parameter. A row with
+  several numbers (`From=+15005550006|+15005550007`) is one line;
+  incoming messages to any of them are attributed to it, and chat messages
+  are recorded with the number they are sent from.
+- A row that sends through a Messaging Service (`MessagingServiceSid=MG…`)
+  has no numbers of its own: list them in `From=` as well, so incoming
+  messages to them are attributed to the line.
+- Outside a `Production` environment, a number must be allowed by both this
+  extension and the SMS provider (com.blackbricksoftware.twiliosms has its
+  own allowed-recipients list, lockdown and test mode).
 
 ## Configuration
 

@@ -59,7 +59,8 @@ render it (it would duplicate the delivery row).
 ### Live environment facts
 
 - **Several active Twilio lines** in `civicrm_sms_provider`, one per
-  program. All `name = org.civicrm.sms.twilio`; the From number lives in
+  program (`name = org.civicrm.sms.twilio` or
+  `com.blackbricksoftware.twiliosms`); the From number lives in
   `api_params` (newline `key = value` text: `From=+1...`). More than one row
   can carry `is_default = 1` (data quirk — don't trust is_default alone).
 - Real volume: 292 Inbound SMS, 326 SMS, 6,643 SMS delivery activities.
@@ -80,9 +81,11 @@ render it (it would duplicate the delivery row).
 - `CRM_Activity_BAO_Activity::sendSMS()` is **deprecated since 5.71** — not
   used.
 - The real primitive is `sendSMSMessage($toID, &$text, $smsProviderParams,
-  $activityID, $sourceContactID)` — but it swallows provider errors: Twilio's
-  `send()` returns a **PEAR_Error instead of throwing**, so `sendSMSMessage`
-  reports success on Twilio API failure. A chat UI must surface real failures,
+  $activityID, $sourceContactID)` — but it swallows provider errors: some
+  providers' `send()` returns a **PEAR_Error instead of throwing**
+  (`org.civicrm.sms.twilio` does; `com.blackbricksoftware.twiliosms` throws
+  `CRM_Core_Exception`), so `sendSMSMessage` can report success on an API
+  failure. A chat UI must surface real failures,
   so our send action talks to the provider directly (see §4) and replicates
   the 3 things `sendSMSMessage` does around it: recipient phone resolution,
   provider param injection (`contact_id`, `parent_activity_id`), and the
@@ -224,8 +227,13 @@ interface LineResolver {
 }
 ```
 
-Shipped: `TwilioLineResolver` (parses `From=` out of `api_params`, including
-`|`-separated pools; reads To/From from the inbound webhook request). Other
+Shipped: `TwilioLineResolver`, for rows named `com.blackbricksoftware.twiliosms`
+or `org.civicrm.sms.twilio` (parses `From=` out of `api_params` the way
+`com.blackbricksoftware.twiliosms` does: a repeated key's last value wins, an
+exact `From` beats other spellings, `|`-separated pools; reads To/From from the
+inbound webhook request). A Messaging Service row (`MessagingServiceSid=`)
+has no numbers to parse: list them in `From=` too, so the line has numbers
+and inbound messages to them are attributed. Other
 providers: a dispatched event (`sms_chat.resolvers`) lets any extension
 supply a resolver for its provider; unresolvable providers degrade gracefully
 (line = provider title, no number badge, inbound untagged). Adding provider
@@ -241,11 +249,14 @@ Written by:
   activity list stays informative for staff who never open the chat tab.
 - **Outbound via chat**: `SmsChat.send` knows the provider — writes the
   custom fields on the parent `SMS` and on the provider-created
-  `SMS delivery` (located by SID) directly.
+  `SMS delivery` (located by SID) directly. For a pool line the number is
+  the one the provider will use: `com_blackbricksoftware_twiliosms::fromNumberFor()`
+  (a recipient always gets the same number of the pool); providers without
+  it give the line's first number.
 - **Outbound via core mass/send forms**: not attributable at creation time
   from a post hook (the provider picks From internally, possibly from a
-  pool, and nothing observable records it) — stays untagged, shown as
-  line-unknown. Accepted.
+  pool, and the delivery activity doesn't record it) — stays untagged, shown
+  as line-unknown. Accepted.
 - **No backfill.** Historical data renders as-is; whatever attribution can be
   read at display time is shown, unknown stays unknown. (Install-specific
   detail formats are not this extension's business.)
@@ -330,8 +341,10 @@ going forward our own sends stamp it (below).
 - Sends via the provider directly (`CRM_SMS_Provider::singleton(['provider_id'
   => ...])->send(...)`) with the params `sendSMSMessage` would have injected
   (`To`, `contact_id`, `parent_activity_id`), then **checks
-  `is_a($result, 'PEAR_Error')`** and throws a real API4 exception with the
-  Twilio message on failure — the one behavior core's path can't give us.
+  `is_a($result, 'PEAR_Error')`** (and catches what the provider throws) and
+  throws a real API4 exception with the provider's message on failure — the
+  one behavior core's path can't give us. The provider is loaded before
+  anything is recorded.
   On failure the parent activity is deleted again (no phantom "sent" record;
   the UI shows the error on the bubble instead).
 - Adds the `ActivityContact` target row (record type Targets) exactly as
@@ -426,11 +439,13 @@ config-as-code):
 
 **Standing rule: no text messages are sent — by test, by accident, by any
 path — until the safeguards above exist; live-send testing then targets an
-allowlisted test number only.** Inbound flow is testable safely today by POSTing to
-`civicrm/sms/callback?provider_id=N` locally (it's an unauthenticated route —
-which is itself a pre-existing exposure worth noting for a future hardening
-pass: Twilio signature validation ships in the twilio ext but is never
-called).
+allowlisted test number only.** Inbound flow is testable locally by POSTing to
+`civicrm/sms/callback?provider_id=N`; with `com.blackbricksoftware.twiliosms`
+the request needs a valid `X-Twilio-Signature` for the site's webhook secret.
+
+Outside `Production`, a number must be allowed by both this extension's
+settings and the SMS provider's own (`com.blackbricksoftware.twiliosms` has
+its own allowed-recipients list, lockdown and test mode).
 
 ## 8. Known constraints, accepted
 
@@ -441,10 +456,10 @@ called).
   and junk `{digits}@mobile.sms` contacts are upstream behaviors the chat
   displays but doesn't cause. A proper E.164 `hook_civicrm_inboundSMS`
   matcher is a candidate follow-up, not v1.
-- Twilio delivery-status callbacks are discarded by the twilio ext
-  (`callback()` is a no-op), so "delivered/failed after accept" isn't
-  knowable; our send-time PEAR_Error check catches API-level rejects, which
-  is what actually bites.
+- The chat doesn't show delivery status. `com.blackbricksoftware.twiliosms`
+  marks an undelivered or failed message's `SMS delivery` activity
+  Unreachable; the bubble doesn't reflect it yet. Our send-time failure check
+  catches API-level rejects, which is what actually bites.
 - One thread per contact with a line FILTER (§4a), not separate threads.
 - No read/unread state in v1 (activities have no read flag; inventing one
   means schema + cross-user semantics — a follow-up if the tab needs a badge).
@@ -475,5 +490,5 @@ called).
   contacts, filterable by line (the Google Messages sidebar, for the client
   navigation "see everything" use case at org level, not per contact).
 - Unread tracking + tab count badge; browser notifications.
-- E.164 inbound matcher; Twilio webhook signature validation.
-- Delivery-status capture (implement the twilio ext's no-op `callback()`).
+- E.164 inbound matcher.
+- Delivery status on bubbles (the `SMS delivery` activity's status).
