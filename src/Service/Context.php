@@ -3,7 +3,6 @@ declare(strict_types = 1);
 
 namespace BlackBrickSoftware\CiviCRMSmsChat\Service;
 
-use Civi\Api4\Activity;
 use Civi\Api4\Contact;
 use Civi\Api4\Phone;
 
@@ -19,13 +18,10 @@ final class Context {
   public const MAX_CHARS = 460; // CRM_SMS_Provider::MAX_SMS_CHAR
 
   /** Every blocker, in the order they are reported. */
-  public const BLOCKERS = ['no_permission', 'no_provider', 'deceased', 'do_not_sms', 'no_mobile', 'deleted', 'not_allowed', 'locked_down', 'opted_out'];
+  public const BLOCKERS = ['no_permission', 'no_provider', 'deceased', 'do_not_sms', 'no_mobile', 'deleted', 'not_allowed', 'locked_down'];
 
   /** At most this many other contacts sharing the number are named. */
   public const SHARED_VISIBLE_LIMIT = 25;
-
-  /** Longer details cannot hold a keyword message, even with a preamble. */
-  private const OPT_OUT_MAX_LENGTH = 400;
 
   /**
    * The getContext result (see SmsChat.getContext).
@@ -60,7 +56,6 @@ final class Context {
       'lines' => array_values($state['lines']),
       'canSms' => $state['blockers'] === [],
       'blockers' => $state['blockers'],
-      'optOut' => $state['optOut'],
       'sharedWith' => self::sharedWith($contactId, $state['recipient'], $checkPermissions),
       'maxChars' => self::MAX_CHARS,
       // Safety posture, so the UI can say what will actually happen on Send.
@@ -107,14 +102,13 @@ final class Context {
    * What a send needs: the recipient number and the blockers, read without
    * permission checks (sending permission is the API layer's job).
    *
-   * @return array{recipient: ?string, blockers: string[], optOut: ?array}
+   * @return array{recipient: ?string, blockers: string[]}
    */
   public static function sendable(int $contactId): array {
     $state = self::state($contactId, FALSE);
     return [
       'recipient' => $state['recipient'],
       'blockers' => $state['blockers'],
-      'optOut' => $state['optOut'],
     ];
   }
 
@@ -144,7 +138,7 @@ final class Context {
    * @param string|null $guardBlocker RecipientGuard::blocker() for the recipient
    * @return string[] in BLOCKERS order
    */
-  public static function blockers(array $contact, ?string $recipient, bool $canSendPermission, bool $hasLines, ?string $guardBlocker, bool $optedOut): array {
+  public static function blockers(array $contact, ?string $recipient, bool $canSendPermission, bool $hasLines, ?string $guardBlocker): array {
     $found = [
       'no_permission' => !$canSendPermission,
       'no_provider' => !$hasLines,
@@ -154,7 +148,6 @@ final class Context {
       'deleted' => !empty($contact['is_deleted']),
       'not_allowed' => $guardBlocker === RecipientGuard::NOT_ALLOWED,
       'locked_down' => $guardBlocker === RecipientGuard::LOCKED_DOWN,
-      'opted_out' => $optedOut,
     ];
     return array_values(array_filter(self::BLOCKERS, fn(string $blocker): bool => $found[$blocker]));
   }
@@ -182,7 +175,6 @@ final class Context {
     $lines = Lines::all();
     $canSendPermission = \CRM_Core_Permission::check('send SMS');
     $guardBlocker = \Civi::service(RecipientGuard::class)->blocker($recipient);
-    $optOut = self::optOut($contactId);
 
     return [
       'contact' => $contact,
@@ -191,101 +183,8 @@ final class Context {
       'recipient' => $recipient,
       'lines' => $lines,
       'canSendPermission' => $canSendPermission,
-      'optOut' => $optOut,
-      'blockers' => self::blockers($contact, $recipient, $canSendPermission, $lines !== [], $guardBlocker, $optOut !== NULL),
+      'blockers' => self::blockers($contact, $recipient, $canSendPermission, $lines !== [], $guardBlocker),
     ];
-  }
-
-  /**
-   * The contact's latest opt-out keyword reply with no later opt-in, however
-   * old (OptOut::scan()).
-   *
-   * Only short incoming messages containing one of the keywords are read,
-   * newest first, in batches; the exact check is OptOut's. The SMS_Chat line
-   * of the reply is read without permission checks: it only names the line
-   * of a message in a thread the viewer can already see.
-   *
-   * @return array{at: string, keyword: string, lineTitle: ?string}|null
-   */
-  private static function optOut(int $contactId): ?array {
-    $typeId = (int) \CRM_Core_PseudoConstant::getKey('CRM_Activity_BAO_Activity', 'activity_type_id', 'Inbound SMS');
-    if (!$typeId) {
-      return NULL;
-    }
-    $found = OptOut::scan(
-      fn(?array $after): array => self::optOutCandidates($contactId, $typeId, $after, OptOut::SCAN_BATCH),
-      OptOut::SCAN_BATCH
-    );
-    if ($found === NULL) {
-      return NULL;
-    }
-    $line = NULL;
-    if (CustomData::available()) {
-      $line = Activity::get(FALSE)
-        ->addSelect('SMS_Chat.line_number')
-        ->addWhere('id', '=', $found['id'])
-        ->execute()->first()['SMS_Chat.line_number'] ?? NULL;
-    }
-    $lineInfo = Lines::byNumber($line ?: $found['preambleTo']);
-    return [
-      'at' => $found['at'],
-      'keyword' => $found['keyword'],
-      'lineTitle' => $lineInfo['title'] ?? NULL,
-    ];
-  }
-
-  /**
-   * One batch of the contact's short incoming messages that contain an
-   * OptOut::SEARCH_TERMS substring, newest first, strictly before $after
-   * (the date and id of the last message of the previous batch).
-   *
-   * @param array{at: string, id: int}|null $after
-   * @return array<int, array{id: int, at: string, body: string, preambleTo: ?string}>
-   */
-  private static function optOutCandidates(int $contactId, int $typeId, ?array $after, int $limit): array {
-    $params = [
-      1 => [$contactId, 'Integer'],
-      2 => [Conversation::targetRecordTypeId(), 'Integer'],
-      3 => [$typeId, 'Integer'],
-    ];
-    $likes = [];
-    foreach (OptOut::SEARCH_TERMS as $term) {
-      $n = count($params) + 1;
-      $params[$n] = ['%' . $term . '%', 'String'];
-      $likes[] = "a.details LIKE %{$n}";
-    }
-    $before = '';
-    if ($after !== NULL) {
-      $at = count($params) + 1;
-      $id = $at + 1;
-      $params[$at] = [$after['at'], 'String'];
-      $params[$id] = [$after['id'], 'Integer'];
-      $before = "AND (a.activity_date_time < %{$at} OR (a.activity_date_time = %{$at} AND a.id < %{$id}))";
-    }
-    $dao = \CRM_Core_DAO::executeQuery(
-      'SELECT a.id, a.activity_date_time, a.details
-        FROM civicrm_activity a
-        INNER JOIN civicrm_activity_contact ac ON ac.activity_id = a.id
-        WHERE ac.contact_id = %1 AND ac.record_type_id = %2
-          AND a.activity_type_id = %3 AND a.is_deleted = 0
-          AND CHAR_LENGTH(a.details) <= ' . self::OPT_OUT_MAX_LENGTH . '
-          AND (' . implode(' OR ', $likes) . ')
-          ' . $before . '
-        ORDER BY a.activity_date_time DESC, a.id DESC
-        LIMIT ' . $limit,
-      $params
-    );
-    $messages = [];
-    while ($dao->fetch()) {
-      [$body, $preambleTo] = Conversation::parseDetails((string) $dao->details, TRUE);
-      $messages[] = [
-        'id' => (int) $dao->id,
-        'at' => (string) $dao->activity_date_time,
-        'body' => $body,
-        'preambleTo' => $preambleTo,
-      ];
-    }
-    return $messages;
   }
 
   /**

@@ -95,7 +95,7 @@ class Sender {
       // arbitrary "To": that path would bypass consent. Sending permission is
       // the API layer's job, and the guard below gives its own reason.
       $context = $this->sendable($contactId);
-      $reasons = self::blockerReasons(array_diff($context['blockers'], ['no_permission', RecipientGuard::NOT_ALLOWED, RecipientGuard::LOCKED_DOWN]), $context['optOut']);
+      $reasons = self::blockerReasons(array_diff($context['blockers'], ['no_permission', RecipientGuard::NOT_ALLOWED, RecipientGuard::LOCKED_DOWN]));
       if ($reasons !== []) {
         throw self::userError(E::ts('This contact cannot be texted: %1.', [1 => implode('; ', $reasons)]));
       }
@@ -223,7 +223,7 @@ class Sender {
    * @param string[] $blockers
    * @return string[]
    */
-  public static function blockerReasons(array $blockers, ?array $optOut = NULL): array {
+  public static function blockerReasons(array $blockers): array {
     $reasons = [];
     foreach ($blockers as $blocker) {
       $reasons[] = match ($blocker) {
@@ -233,7 +233,6 @@ class Sender {
         'do_not_sms' => E::ts('the contact is set to "Do not SMS"'),
         'no_mobile' => E::ts('the contact has no mobile number'),
         'deleted' => E::ts('the contact is in the trash'),
-        'opted_out' => E::ts('the contact replied %1 to opt out and has not replied START', [1 => $optOut['keyword'] ?? 'STOP']),
         RecipientGuard::NOT_ALLOWED => E::ts('the number is not on the allowed-recipients list'),
         RecipientGuard::LOCKED_DOWN => E::ts('sending is locked down in this environment'),
         default => (string) $blocker,
@@ -269,7 +268,7 @@ class Sender {
   }
 
   /**
-   * @return array{recipient: ?string, blockers: string[], optOut: ?array}
+   * @return array{recipient: ?string, blockers: string[]}
    */
   protected function sendable(int $contactId): array {
     return Context::sendable($contactId);

@@ -124,54 +124,6 @@ namespace {
     }
   }
 
-  if (!class_exists('CRM_Core_DAO')) {
-    /**
-     * executeQuery() only: composes the SQL the way core does (strtr over
-     * %n placeholders, strings quoted) and hands it, with the params, to a
-     * test's handler, which returns the rows.
-     */
-    class CRM_Core_DAO {
-
-      /** @var (\Closure(string, array): array)|null composed SQL, params => rows */
-      public static ?\Closure $handler = NULL;
-
-      /** @var string[] composed SQL of every call */
-      public static array $queries = [];
-
-      public static function executeQuery($sql, $params = []) {
-        $replace = [];
-        foreach ($params as $n => [$value, $type]) {
-          $replace['%' . $n] = $type === 'String' ? "'" . addslashes((string) $value) . "'" : (string) (int) $value;
-        }
-        $composed = strtr($sql, $replace);
-        self::$queries[] = $composed;
-        $rows = self::$handler ? (self::$handler)($composed, $params) : [];
-        return new class($rows) {
-
-          public function __construct(private array $rows) {}
-
-          public function fetch(): bool {
-            $row = array_shift($this->rows);
-            if ($row === NULL) {
-              return FALSE;
-            }
-            foreach ($row as $key => $value) {
-              $this->$key = $value;
-            }
-            return TRUE;
-          }
-
-        };
-      }
-
-      public static function reset(): void {
-        self::$handler = NULL;
-        self::$queries = [];
-      }
-
-    }
-  }
-
   if (!interface_exists('CRM_Utils_Cache_Interface')) {
     /**
      * The part of CiviCRM's cache interface that src/ uses.

@@ -14,7 +14,6 @@ export function normalizeContext(ctx) {
     lines: (c.lines || []).map((l) => ({ ...l, id: Number(l.id), numbers: l.numbers || [] })),
     blockers: c.blockers || [],
     canSms: !!c.canSms,
-    optOut: c.optOut || null,
     sharedWith: {
       count: Number(shared.count) || 0,
       visible: (shared.visible || []).map((v) => ({ ...v, id: Number(v.id) })),

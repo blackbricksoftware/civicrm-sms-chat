@@ -59,11 +59,6 @@ final class Lines {
     return self::$lines = $lines;
   }
 
-  /** The current line owning a given number, or NULL. */
-  public static function byNumber(?string $number): ?array {
-    return self::findByNumber(self::all(), $number);
-  }
-
   /**
    * The line in $lines owning a given number, or NULL.
    *

@@ -2,8 +2,8 @@
 import { ref, computed, watch, nextTick, onMounted } from 'vue';
 import { UNKNOWN } from '../lib/colors.js';
 import { smsInfo } from '../lib/segments.js';
-import { dateLabel, prettyNumber } from '../lib/format.js';
-import S, { uiLocale } from '../strings.js';
+import { prettyNumber } from '../lib/format.js';
+import S from '../strings.js';
 
 const props = defineProps({
   context: { type: Object, required: true },
@@ -37,13 +37,6 @@ function noMobileText() {
   const list = phones.map((p) => `${p.phone} (${[p.type, p.location].filter(Boolean).join(', ')})`).join('; ');
   return S.blockNoMobile(list);
 }
-function optedOutText() {
-  const o = props.context.optOut;
-  if (!o || !o.at) return S.blockOptedOut();
-  const keyword = String(o.keyword || '').toUpperCase();
-  const date = dateLabel(o.at, uiLocale());
-  return o.lineTitle ? S.blockOptedOutVia(keyword, date, o.lineTitle) : S.blockOptedOutOn(keyword, date);
-}
 function blockerText(code) {
   switch (code) {
     case 'no_mobile': return noMobileText();
@@ -55,7 +48,6 @@ function blockerText(code) {
     case 'not_allowed':
       return props.context.recipient ? S.blockNotAllowed(prettyNumber(props.context.recipient)) : S.blockNotAllowedNoNumber();
     case 'locked_down': return S.blockLockedDown(lockdown.value.environment);
-    case 'opted_out': return optedOutText();
     default: return S.blockOther(code);
   }
 }

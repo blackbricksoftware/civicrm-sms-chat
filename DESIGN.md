@@ -14,7 +14,7 @@ event for other providers.
 | Path | Role |
 |---|---|
 | `sms_chat.php` | `hook_civicrm_container` (registers the services and one `addSubscriber` line per feature; comment a line out to disable that feature), `hook_civicrm_uninstall`, and the civix-delegated hooks |
-| `src/Service/` | `Config` (settings), `RecipientGuard` (allowed list and lockdown), `Sender` (sending), `Context` (header and composer state), `Conversation` (thread query and message DTOs), `Lines` (provider rows as lines), `CustomData` (the `SMS_Chat` custom group), `OptOut` (keywords), `PhoneNumber` (the number a message goes to), `Preamble` (the inbound From/To block), `Access` (contact visibility), `Uninstall`, `Log` |
+| `src/Service/` | `Config` (settings), `RecipientGuard` (allowed list and lockdown), `Sender` (sending), `Context` (header and composer state), `Conversation` (thread query and message DTOs), `Lines` (provider rows as lines), `CustomData` (the `SMS_Chat` custom group), `PhoneNumber` (the number a message goes to), `Preamble` (the inbound From/To block), `Access` (contact visibility), `Uninstall`, `Log` |
 | `src/Line/` | `LineResolverInterface`, the `LineResolvers` registry and `TwilioLineResolver` |
 | `src/Subscriber/` | Contact tab, inbound line tagging, settings-form freezing, navigation menu, System Status checks |
 | `Civi/Api4/` | The `SmsChat` entity and its three actions (API4 discovers them here) |
@@ -213,7 +213,6 @@ One call with everything the header and composer need (`result[0]`):
 | `allPhones` | Every phone, so the UI can explain a missing Mobile: `[{id, phone, type, location, isPrimary, isMobile}]` |
 | `lines` | `[{id, title, numbers[], isDefault}]` |
 | `canSms`, `blockers` | Whether a send can go, and if not why (see [Recipient checks](#recipient-checks)) |
-| `optOut` | `{at, keyword, lineTitle}` when the contact has opted out, else `null` |
 | `sharedWith` | `{count, visible: [{id, displayName}]}`: other contacts with the same number |
 | `maxChars` | 460 (core's `CRM_SMS_Provider::MAX_SMS_CHAR`) |
 | `sendMode` | `live` or `test` |
@@ -387,30 +386,16 @@ record, so consent checks cannot be bypassed.
 | `deleted` | The contact is in the trash (core would file a reply on another contact) |
 | `not_allowed` | The allowed-recipients list is set and the number is not on it |
 | `locked_down` | The lockdown is in force, the list is empty and test mode is off |
-| `opted_out` | The contact's latest keyword reply is an opt-out |
 
 The composer shows each one before Send; `send` enforces the same rules.
 
-### Opt-outs
-
-Twilio recognises the opt-out keywords STOP, STOPALL, UNSUBSCRIBE, CANCEL,
-END, QUIT, REVOKE and OPTOUT, but blocks only the number (or Messaging
-Service) the reply was sent to, and still forwards the message to the
-webhook. A site
-with several lines must not text the person from another one, so `opted_out`
-blocks every line until the contact replies START, YES or UNSTOP.
-
-A message counts when its whole text, trimmed and case-insensitive, is one of
-the keywords. A first filter in SQL reads the contact's `Inbound SMS`
-activities whose details are at most 400 characters and contain one of the
-keywords as a substring, newest first, in batches of 50 (each batch strictly
-before the last row of the previous one, by date and id). Each row is then
-parsed as above. The first batch that holds an exact keyword decides: its
-newest keyword message, opt-out or opt-in. When the rows run out without
-one, the contact has not opted out. The check therefore covers the whole
-history, however many other replies match the filter. The line is the
-message's `line_number`, or the To of its preamble. The check reads without
-permission checks, so the block holds for every user.
+Keyword replies such as STOP and START are left to the SMS provider: SMS
+Chat does not read replies for them. Twilio refuses to text a number that
+replied STOP to the sending number (or Messaging Service) until it replies
+START; the send fails with the provider's message (see [Sending](#sending)),
+and the chat marks the message "Not sent" with that reason. A line that
+sends from another number can still text the contact; `do_not_sms` blocks
+every line.
 
 ### Shared numbers
 
@@ -591,10 +576,9 @@ no upgrader and there are no schema changes.
   overrides `Sender`'s protected seams (lines, contact state, activity
   records, cache, lock), so the send flow, idempotency and failure handling
   are tested without a database. The tests cover settings parsing, the
-  recipient guard, recipient numbers, opt-out keywords and the opt-out scan,
-  details parsing and tapbacks, line filters and the thread queries, the
-  resolvers, inbound tagging, the managed custom fields and the System
-  Status checks.
+  recipient guard, recipient numbers, details parsing and tapbacks, line
+  filters and the thread queries, the resolvers, inbound tagging, the managed
+  custom fields and the System Status checks.
 - **UI** (`cd ui && npm test`, `node --test`): the API client and the logic
   in `ui/src/lib/` (merging and reconciling rows, the poll cursor and
   backoff, error classification, segments, dates, colours and their

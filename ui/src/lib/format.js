@@ -41,10 +41,6 @@ export function timeLabel(at, locale) {
   return parseAt(at).toLocaleTimeString(locale, { hour: 'numeric', minute: '2-digit' });
 }
 
-export function dateLabel(at, locale) {
-  return parseAt(at).toLocaleDateString(locale, { year: 'numeric', month: 'short', day: 'numeric' });
-}
-
 // Only a North American number (+1 and ten more digits) is reformatted;
 // anything else is shown as given.
 export function prettyNumber(n) {

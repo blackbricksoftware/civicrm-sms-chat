@@ -18,8 +18,6 @@ separate message store.
 - **No new permissions.** If you can view a contact, you can read its thread
   (the messages your activity access allows). With `send SMS` you can also
   send.
-- **Opt-outs respected.** A contact who replied STOP is not texted from any
-  line until they reply START.
 - **Safe copies of production.** Outside a `Production` environment, SMS
   Chat sends only to an allowed-recipients list.
 
@@ -99,9 +97,9 @@ Administration Console › System Status. There are no database upgrade steps.
   they are known. A message the provider reports as undelivered shows "Not
   delivered" and the reason.
 - When the contact cannot be texted, the composer is disabled and says why:
-  no phone of type Mobile, "Do not SMS", deceased, in the trash, opted out,
-  not on the allowed-recipients list, sending locked down, no SMS provider,
-  or no `send SMS` permission.
+  no phone of type Mobile, "Do not SMS", deceased, in the trash, not on the
+  allowed-recipients list, sending locked down, no SMS provider, or no
+  `send SMS` permission.
 - Banners say when test mode is on, when sending is limited to an
   allowed-recipients list, and when the contact's number is also on other
   contacts (a reply from it may be filed on one of them; the banner links to
@@ -122,18 +120,15 @@ written. A 10-digit number without one is taken as North American and gets
 the number a message goes to. Store numbers outside North America in
 international format (`+44…`).
 
-### Opt-outs
+### STOP and START
 
-A contact is not texted from any line when the latest of their replies that
-consists of just one of these words is an opt-out:
-
-- opt-out: STOP, STOPALL, UNSUBSCRIBE, CANCEL, END, QUIT, REVOKE, OPTOUT;
-- opt-in: START, YES, UNSTOP.
-
-Case and surrounding spaces do not matter. The composer shows the word, the
-date and the line it arrived on. Providers such as Twilio block only the
-number the STOP was sent to; SMS Chat blocks every line. It does not change
-the contact's "Do not SMS" setting.
+SMS Chat does not act on keyword replies such as STOP and START; they are
+left to the SMS provider. Twilio, for example, refuses to text a number that
+replied STOP to the sending number (or Messaging Service) until that number
+replies START; a line that sends from another number can still text it. When
+a provider refuses a message, the chat marks it "Not sent" with the
+provider's reason, or "Not delivered" when the provider reports the refusal
+later. To stop texts to a contact from every line, set "Do not SMS".
 
 ## Twilio
 
@@ -262,8 +257,9 @@ recorded. Without the method, or when it returns `NULL`, the line's first
 number is recorded.
 
 The UI talks to three API4 actions: `SmsChat.getContext`,
-`SmsChat.getMessages` and `SmsChat.send` (which needs `send SMS`). Their
-parameters and results are described in [DESIGN.md](DESIGN.md#api).
+`SmsChat.getMessages` and `SmsChat.send` (which needs `send SMS`). They are
+the bundled UI's own interface and change with it, in minor releases too.
+Their parameters and results are described in [DESIGN.md](DESIGN.md#api).
 
 Hooks are wired in `sms_chat.php`'s `hook_civicrm_container()`, one
 `EventSubscriber` per feature under

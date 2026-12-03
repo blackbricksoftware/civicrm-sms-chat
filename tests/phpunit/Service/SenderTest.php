@@ -312,8 +312,8 @@ final class SenderTest extends TestCase {
 
   public function testBlockerReasons(): void {
     $this->assertSame(
-      ['the contact is deceased', 'the contact replied STOPALL to opt out and has not replied START'],
-      Sender::blockerReasons(['deceased', 'opted_out'], ['keyword' => 'STOPALL'])
+      ['the contact is deceased', 'the contact is set to "Do not SMS"'],
+      Sender::blockerReasons(['deceased', 'do_not_sms'])
     );
     $this->assertSame(['the contact is in the trash'], Sender::blockerReasons(['deleted']));
     $this->assertSame([], Sender::blockerReasons([]));

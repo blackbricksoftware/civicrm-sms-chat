@@ -17,8 +17,8 @@ class FakeSender extends Sender {
     7 => ['id' => 7, 'title' => 'Main line', 'numbers' => ['+15005550006'], 'isDefault' => TRUE],
   ];
 
-  /** @var array{recipient: ?string, blockers: string[], optOut: ?array} */
-  public array $context = ['recipient' => '+15005550001', 'blockers' => [], 'optOut' => NULL];
+  /** @var array{recipient: ?string, blockers: string[]} */
+  public array $context = ['recipient' => '+15005550001', 'blockers' => []];
 
   public FakeCache $cache;
 

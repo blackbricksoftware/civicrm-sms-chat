@@ -1,3 +1,10 @@
+# v1.1.0 (2026-12-02)
+
+- Removed: opt-out keyword checks. SMS Chat no longer reads a contact's replies for STOP or START, and no longer blocks a contact who replied STOP; that is left to the SMS provider. Twilio refuses texts to a number that replied STOP to the sending number, and the chat shows the provider's reason when it refuses a message.
+- API: `getContext` no longer returns `optOut`, and the `opted_out` blocker is removed. The `SmsChat` API4 actions are the bundled UI's own interface and change with it, in minor releases too.
+- README and DESIGN.md: the opt-out sections are replaced by a note that STOP and START are left to the SMS provider, and that "Do not SMS" stops texts from every line.
+- Upgrading from 1.0.0: a contact who replied STOP is no longer blocked on every line. Twilio refuses texts from the number (or Messaging Service) that received the STOP, so another line can still text the contact. Set "Do not SMS" on a contact who must not be texted from any line.
+
 # v1.0.0 (2026-12-02)
 
 - Stable release, for CiviCRM 6.10+. Requires PHP 8.3+ (8.3 to 8.5); PHP 8.1 and 8.2 are no longer supported.

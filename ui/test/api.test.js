@@ -116,8 +116,8 @@ test('a send that resolves with no API response is unclear, not sent', async () 
 });
 
 test('a send refusal keeps its message; a send in progress is recognised', async () => {
-  api4 = failWith(500, '/civicrm/ajax/api4/SmsChat/send', { error_code: 0, error_message: 'This contact has opted out.', error_id: 'x', status: 500 });
-  assert.deepEqual(describeError(await rejection(sendMessage(5, 1, 'Hi', 'r'))), { kind: 'error', message: 'This contact has opted out.' });
+  api4 = failWith(500, '/civicrm/ajax/api4/SmsChat/send', { error_code: 0, error_message: 'This contact cannot be texted: the contact is set to "Do not SMS".', error_id: 'x', status: 500 });
+  assert.deepEqual(describeError(await rejection(sendMessage(5, 1, 'Hi', 'r'))), { kind: 'error', message: 'This contact cannot be texted: the contact is set to "Do not SMS".' });
   api4 = failWith(500, '/civicrm/ajax/api4/SmsChat/send', { error_code: 'in_progress', error_message: 'This message is already being sent.', status: 500 });
   assert.equal(describeError(await rejection(sendMessage(5, 1, 'Hi', 'r'))).kind, 'in_progress');
 });
