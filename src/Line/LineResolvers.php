@@ -3,13 +3,14 @@ declare(strict_types = 1);
 
 namespace BlackBrickSoftware\CiviCRMSmsChat\Line;
 
+use BlackBrickSoftware\CiviCRMSmsChat\Service\Log;
 use Civi\Core\Event\GenericHookEvent;
 
 /**
  * Registry of LineResolverInterface implementations.
  *
  * Built-in: Twilio. Extension point: listen to the `sms_chat.resolvers`
- * event and append to $event->resolvers — e.g.
+ * event and append to $event->resolvers, e.g.
  *
  *   Civi::dispatcher()->addListener('sms_chat.resolvers', function ($e) {
  *     $e->resolvers[] = new MyProviderLineResolver();
@@ -26,9 +27,20 @@ final class LineResolvers {
   public static function all(): array {
     if (self::$resolvers === NULL) {
       $resolvers = [new TwilioLineResolver()];
-      $event = GenericHookEvent::create(['resolvers' => &$resolvers]);
-      \Civi::dispatcher()->dispatch(self::EVENT, $event);
-      self::$resolvers = array_values(array_filter($resolvers, fn($r) => $r instanceof LineResolverInterface));
+      try {
+        $event = GenericHookEvent::create(['resolvers' => &$resolvers]);
+        \Civi::dispatcher()->dispatch(self::EVENT, $event);
+      }
+      catch (\Throwable $e) {
+        // Keep what was registered before the failing listener, including
+        // the built-in resolver.
+        (new Log())->warning('a {event} listener failed: {error}', [
+          'event' => self::EVENT,
+          'error' => $e->getMessage(),
+          'exception' => $e,
+        ]);
+      }
+      self::$resolvers = array_values(array_filter((array) $resolvers, fn($r) => $r instanceof LineResolverInterface));
     }
     return self::$resolvers;
   }
@@ -40,6 +52,13 @@ final class LineResolvers {
       }
     }
     return NULL;
+  }
+
+  /**
+   * @internal Clears the registered resolvers (tests, long-running processes).
+   */
+  public static function reset(): void {
+    self::$resolvers = NULL;
   }
 
 }

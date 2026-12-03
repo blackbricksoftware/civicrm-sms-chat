@@ -28,7 +28,7 @@ class SettingsFormSubscriber implements EventSubscriberInterface {
     $overridden = [];
     foreach ($form->_elements ?? [] as $element) {
       $name = (string) $element->getName();
-      if (!str_starts_with($name, 'sms_chat_') || !$this->config->isOverridden($name)) {
+      if (!in_array($name, Config::SETTINGS, TRUE) || !$this->config->isOverridden($name)) {
         continue;
       }
       $overridden[] = $name;

@@ -1,5 +1,5 @@
-Package: com.blackbricksoftware.smschat
-Copyright (C) 2026, FIXME <FIXME>
+Package: sms_chat
+Copyright (C) 2026, David Hayes <david@blackbrick.software>
 Licensed under the GNU Affero Public License 3.0 (below).
 
 -------------------------------------------------------------------------------

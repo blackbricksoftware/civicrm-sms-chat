@@ -47,13 +47,13 @@ class ChatTabSubscriber implements EventSubscriberInterface {
       'id' => 'sms_chat',
       'title' => E::ts('SMS Chat'),
       'icon' => 'crm-i fa-comments',
-      // Right after core's Activities tab (weight 60) — the chat is a view
+      // Just before core's Activities tab (weight 70): the chat is a view
       // over the same records.
       'weight' => 65,
       'url' => \CRM_Utils_System::url('civicrm/contact/view/sms_chat', "reset=1&cid={$contactId}"),
       // No 'contact_type': organizations text too.
-      // No 'count' (yet): a per-contact unread/message count on every summary
-      // load is not worth the query until read-tracking exists.
+      // No 'count': a per-contact message count would add a query to every
+      // contact summary load, and there is no read state to count against.
     ];
   }
 

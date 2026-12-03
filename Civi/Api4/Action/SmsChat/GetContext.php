@@ -8,8 +8,8 @@ use Civi\Api4\Generic\Result;
 use BlackBrickSoftware\CiviCRMSmsChat\Service\Context;
 
 /**
- * Header/composer state for one contact: identity, mobile numbers, consent,
- * lines, send capability and blockers.
+ * Header/composer state for one contact: identity, mobile numbers, the
+ * number a send goes to, consent, lines, send capability and blockers.
  */
 class GetContext extends AbstractAction {
 
@@ -17,10 +17,10 @@ class GetContext extends AbstractAction {
    * @var int
    * @required
    */
-  protected int $contactId;
+  protected $contactId;
 
   public function _run(Result $result): void {
-    $result[] = Context::build($this->contactId, $this->getCheckPermissions());
+    $result[] = Context::build((int) $this->contactId, $this->getCheckPermissions());
   }
 
 }

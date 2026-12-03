@@ -5,7 +5,8 @@ declare(strict_types = 1);
 require_once 'sms_chat.civix.php';
 // phpcs:enable
 
-use CRM_SmsChat_ExtensionUtil as E;
+use BlackBrickSoftware\CiviCRMSmsChat\Service;
+use BlackBrickSoftware\CiviCRMSmsChat\Subscriber;
 use Symfony\Component\DependencyInjection\ContainerBuilder;
 use Symfony\Component\DependencyInjection\Definition;
 use Symfony\Component\DependencyInjection\Reference;
@@ -20,16 +21,24 @@ use Symfony\Component\DependencyInjection\Reference;
  * @link https://docs.civicrm.org/dev/en/latest/hooks/hook_civicrm_container/
  */
 function sms_chat_civicrm_container(ContainerBuilder $container): void {
-  $container->autowire(\BlackBrickSoftware\CiviCRMSmsChat\Service\Config::class)->setPublic(TRUE);
-  $container->autowire(\BlackBrickSoftware\CiviCRMSmsChat\Service\Sender::class)->setPublic(TRUE);
+  foreach ([
+    Service\Log::class,
+    Service\Config::class,
+    Service\RecipientGuard::class,
+    Service\Sender::class,
+  ] as $class) {
+    $container->autowire($class)->setPublic(TRUE);
+  }
 
-  $config = new Reference(\BlackBrickSoftware\CiviCRMSmsChat\Service\Config::class);
+  $config = new Reference(Service\Config::class);
+  $log = new Reference(Service\Log::class);
   $container->findDefinition('dispatcher')
     // Comment any line to disable the feature.
-    ->addMethodCall('addSubscriber', [new Definition(\BlackBrickSoftware\CiviCRMSmsChat\Subscriber\ChatTabSubscriber::class)])                       // SMS Chat tab on contact records
-    ->addMethodCall('addSubscriber', [new Definition(\BlackBrickSoftware\CiviCRMSmsChat\Subscriber\InboundLineTaggerSubscriber::class, [$config])])  // inbound SMS: line attribution (+ optional details preamble)
-    ->addMethodCall('addSubscriber', [new Definition(\BlackBrickSoftware\CiviCRMSmsChat\Subscriber\SettingsFormSubscriber::class, [$config])])       // freeze env-managed fields on the settings form
-    ->addMethodCall('addSubscriber', [new Definition(\BlackBrickSoftware\CiviCRMSmsChat\Subscriber\NavigationMenuSubscriber::class)])                // Administer › System Settings › SMS Chat
+    ->addMethodCall('addSubscriber', [new Definition(Subscriber\ChatTabSubscriber::class)])                               // SMS Chat tab on contact records
+    ->addMethodCall('addSubscriber', [new Definition(Subscriber\InboundLineTaggerSubscriber::class, [$config, $log])])    // inbound SMS: line attribution (+ optional details preamble)
+    ->addMethodCall('addSubscriber', [new Definition(Subscriber\SettingsFormSubscriber::class, [$config])])               // freeze env-managed fields on the settings form
+    ->addMethodCall('addSubscriber', [new Definition(Subscriber\NavigationMenuSubscriber::class)])                        // Administer › System Settings › SMS Chat
+    ->addMethodCall('addSubscriber', [new Definition(Subscriber\SystemCheckSubscriber::class, [$config])])                // status checks: test mode, lockdown, custom fields, bundle, allowed list
   ;
 }
 
@@ -58,4 +67,18 @@ function sms_chat_civicrm_install(): void {
  */
 function sms_chat_civicrm_enable(): void {
   _sms_chat_civix_civicrm_enable();
+}
+
+/**
+ * Implements hook_civicrm_uninstall().
+ *
+ * Removes the extension's settings and releases the SMS Chat custom group;
+ * the group and its data are kept. Built directly rather than taken from
+ * the container: CiviCRM calls this hook while the extension is inactive,
+ * when its services are not registered.
+ *
+ * @link https://docs.civicrm.org/dev/en/latest/hooks/hook_civicrm_uninstall
+ */
+function sms_chat_civicrm_uninstall(): void {
+  (new Service\Uninstall())->run();
 }

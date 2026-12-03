@@ -1,494 +1,652 @@
-# SMS Chat — CiviCRM Extension Design
+# Design
 
-Real-time SMS conversation view in a tab on the contact record. Google
-Messages-style: click a contact, open the SMS Chat tab, see the full thread,
-type, send, and watch replies appear without refreshing.
+How SMS Chat works, the decisions behind it, and the CiviCRM and Twilio
+behaviour it relies on. [README.md](README.md) covers installation and
+configuration.
 
-**This is a GENERIC extension for public release into the CiviCRM ecosystem.**
-Nothing install-specific goes in: no assumptions about which providers exist,
-how many lines there are, or what other extensions are present. Provider
-specifics live behind small interfaces with a Twilio implementation shipped
-(Twilio being the dominant CiviCRM SMS provider) and an extension point for
-others. Install-specific concerns (which lines exist, allowlists, test
-contacts) live in each install's own private repo, never here. Config is proper CiviCRM settings (which installs can pin via
-`$civicrm_setting` / env in their civicrm.settings.php — an install's
-env-driven style composes naturally on top).
+The extension is generic: it assumes nothing about which SMS providers exist,
+how many lines a site has, or which other extensions are installed. Provider
+specifics sit behind a small resolver interface, with Twilio shipped and an
+event for other providers.
 
-Extension key: `sms_chat` (composer `blackbricksoftware/civicrm-sms-chat`,
-repo root = extension root). Installs consume it via composer VCS; the
-an installer-path mapping lands it at `ext/sms_chat/` (folder = key).
+## Layout
 
-Structural template: the public BlackBrick extensions `civicrm-saml-auth` and
-`civicrm-container-logs`, whose conventions are adopted wholesale: short
-extension key; code under `src/` in the `BlackBrickSoftware\CiviCRMSmsChat\`
-namespace (`Service/`, `Subscriber/`, `Line/`), API4 classes under `Civi/Api4`
-(where API4 discovery requires them), civix `CRM_SmsChat_*` for pages/forms;
-`declare(strict_types = 1)` everywhere; the hooks file carries ONLY
-`hook_civicrm_container` (autowired services + one `addSubscriber` line per
-feature, comment a line to disable it) plus civix-delegated hooks; every
-setting is env-loadable (`is_env_loadable` + `global_name`
-`CIVICRM_SMSCHAT_*`) with a settings form whose env-managed fields are frozen
-by a subscriber; PHP 8.1+; a tag-triggered GitHub release workflow producing
-the zip.
+| Path | Role |
+|---|---|
+| `sms_chat.php` | `hook_civicrm_container` (registers the services and one `addSubscriber` line per feature; comment a line out to disable that feature), `hook_civicrm_uninstall`, and the civix-delegated hooks |
+| `src/Service/` | `Config` (settings), `RecipientGuard` (allowed list and lockdown), `Sender` (sending), `Context` (header and composer state), `Conversation` (thread query and message DTOs), `Lines` (provider rows as lines), `CustomData` (the `SMS_Chat` custom group), `OptOut` (keywords), `PhoneNumber` (the number a message goes to), `Preamble` (the inbound From/To block), `Access` (contact visibility), `Uninstall`, `Log` |
+| `src/Line/` | `LineResolverInterface`, the `LineResolvers` registry and `TwilioLineResolver` |
+| `src/Subscriber/` | Contact tab, inbound line tagging, settings-form freezing, navigation menu, System Status checks |
+| `Civi/Api4/` | The `SmsChat` entity and its three actions (API4 discovers them here) |
+| `CRM/SmsChat/Page/Chat.php`, `templates/CRM/SmsChat/Page/Chat.tpl` | The tab body: one `<sms-chat>` element and the bundle |
+| `CRM/SmsChat/Form/Settings.php`, `templates/CRM/SmsChat/Form/Settings.tpl` | The settings page |
+| `settings/sms_chat.setting.php` | Setting definitions (all env-loadable) |
+| `managed/CustomGroup_SMS_Chat.mgd.php` | The `SMS_Chat` custom group on SMS activities |
+| `xml/Menu/sms_chat.xml` | Routes: `civicrm/contact/view/sms_chat` (the tab) and `civicrm/admin/sms_chat` (settings) |
+| `ui/` | Vue 3 + Vite source: components in `src/`, testable logic in `src/lib/`, tests in `test/`; builds to `dist/smschat.js` |
+| `dist/` | The built bundle, committed |
+| `tests/phpunit/` | PHPUnit tests, a bootstrap that stubs the CiviCRM classes they touch, and fakes |
 
----
+## Data model
 
-## 1. What the research established (the facts we build on)
+Messages are CiviCRM's own SMS activities; there is no separate message
+store. Activity types are always looked up by `name`, never by label or value.
 
-### The data model (verified against the live community DB, core 6.17)
+| Type (`name`) | What it is |
+|---|---|
+| `SMS` | The parent of an outbound send: one per send job, with one or many target contacts. `details` is the untokenized text. |
+| `SMS delivery` | One per recipient, created by the provider's `send()` (`CRM_SMS_Provider::createActivity()`). `details` is the text actually sent, `result` the provider's message id, and the recipient is the only target. |
+| `Inbound SMS` | One per incoming message, created by `CRM_SMS_Provider::processInbound()`. `details` is the body, `phone_number` the sender. When the provider passes no To (both Twilio providers), source and target are both the sender, so direction is read from the type, never from source/target. |
 
-Three activity types matter (always resolve by `name`, never `value`):
+The thread renders `Inbound SMS` and `SMS delivery` activities that target
+the contact, and not the parent `SMS`: the delivery record is the
+per-recipient truth (the text as sent, its own timestamp, the provider's
+message id, its delivery status), and a bulk SMS mailing then shows up in
+each recipient's thread the way it would on a phone.
 
-| name | label | role |
-|---|---|---|
-| `SMS` | "Outbound SMS" | parent activity of an outbound send; ONE per send job, N target contacts (a mass blast in the live DB has 137 targets on one activity); `details` = un-tokenized template text |
-| `SMS delivery` | per-recipient outbound record | created by the Twilio provider's `send()` (`CRM_SMS_Provider::createActivity`); one per recipient; `details` = the rendered text actually sent; `result` = Twilio SID; target = the recipient |
-| `Inbound SMS` | inbound message | created by `CRM_SMS_Provider::processInbound`; `details` = message body; `phone_number` = sender; `result` = Twilio SmsSid; **source == target == the sender** (Twilio passes `$to = NULL`, so the activity is self-referential — never infer direction from source/target, infer it from the type) |
+### Lines
 
-Statuses are `Completed` for both directions. No custom groups extend any SMS
-activity type in the live DB.
+A **line** is an active `SmsProvider` row of the current domain (or of no
+domain). Its name is the provider's `title`; its numbers come from the
+provider's resolver, normalized to `+digits` (a sender with no digits, such
+as an alphanumeric sender ID, is not a line number). Core does not enforce a
+single default provider, so lines are sorted default-first, then by title,
+and the UI takes the first default. A line may have no numbers.
 
-**Consequence — the thread query renders `Inbound SMS` + `SMS delivery`,
-NOT the parent `SMS`.** The delivery activity is the per-recipient truth:
-rendered text, per-message timestamp, Twilio SID for dedup, exactly one
-target. Bonus: mass blasts naturally appear in each recipient's thread, like
-a real phone's SMS history. The parent `SMS` still gets created on send (it's
-what the activity list shows and what core expects); the chat just doesn't
-render it (it would duplicate the delivery row).
+### Line attribution
 
-### Live environment facts
+The managed custom group `SMS_Chat` (on `SMS`, `SMS delivery` and
+`Inbound SMS`, by name) records:
 
-- **Several active Twilio lines** in `civicrm_sms_provider`, one per
-  program (`name = org.civicrm.sms.twilio` or
-  `com.blackbricksoftware.twiliosms`); the From number lives in
-  `api_params` (newline `key = value` text: `From=+1...`). More than one row
-  can carry `is_default = 1` (data quirk — don't trust is_default alone).
-- Real volume: 292 Inbound SMS, 326 SMS, 6,643 SMS delivery activities.
-- iPhone tapback reactions arrive as ordinary inbound messages
-  ("👍 to «…»", "Removed 👍 from «…»").
-- Inbound `details` may carry install-specific decoration (some installs'
-  customization extensions prepend a `From/To + <hr>` preamble). The renderer treats
-  `details` defensively: strip a leading from/to preamble block when present,
-  display the rest. Generic across installs; no format is assumed.
-- Activity contact roles: 1=Assignees, 2=Source ("Added by"), 3=Targets.
-  The client is addressed as the TARGET — queries and UI key off target
-  containment, never source (core's Twilio inbound is self-referential,
-  source==target==sender; direction always comes from activity type).
-  Historical data is left exactly as-is.
+- `line_number`: the organisation-side number (To for inbound, From for
+  outbound);
+- `peer_number`: the contact-side number.
 
-### Sending (core primitives)
+The group is reserved, its cleanup is `never` (the data survives
+uninstalling) and its update is `always`. Core deactivates an extension's
+managed records when the extension is disabled, and an APIv4 managed update
+writes only the declared values, so the group and both fields declare
+`is_active`: enabling the extension again, reinstalling it, and the first
+cache flush after the declaration changes (as on upgrading to 1.0.0) make
+them active again. API4 only exposes active custom fields, and the group or
+a field can still be deactivated by other means, so every read and write
+first checks that the group and both fields are active
+(`CustomData::available()`) and degrades to no attribution when they are not.
 
-- `CRM_Activity_BAO_Activity::sendSMS()` is **deprecated since 5.71** — not
-  used.
-- The real primitive is `sendSMSMessage($toID, &$text, $smsProviderParams,
-  $activityID, $sourceContactID)` — but it swallows provider errors: some
-  providers' `send()` returns a **PEAR_Error instead of throwing**
-  (`org.civicrm.sms.twilio` does; `com.blackbricksoftware.twiliosms` throws
-  `CRM_Core_Exception`), so `sendSMSMessage` can report success on an API
-  failure. A chat UI must surface real failures,
-  so our send action talks to the provider directly (see §4) and replicates
-  the 3 things `sendSMSMessage` does around it: recipient phone resolution,
-  provider param injection (`contact_id`, `parent_activity_id`), and the
-  `ActivityContact` target row.
-- Recipient eligibility (mirrors core `SMSTrait`): mobile phone
-  (`phone_type_id:name = Mobile`), `phone_numeric` non-empty,
-  `contact.do_not_sms = 0`, `contact.is_deceased = 0`. Primary mobile wins.
-- **There is NO core API (v3 or v4) for sending SMS.** We write our own API4
-  actions — which also satisfies "API4 exclusively": custom actions ARE API4.
-- Permission: core gates sending on `send SMS`.
-- Token rendering: chat messages are literal text — no tokens, no Smarty. We
-  send exactly what the user typed (`disableSmarty` semantics by construction).
-- 460-char core limit (`CRM_SMS_Provider::MAX_SMS_CHAR`).
+The thread reads the two values without permission checks, so line labels
+and the line filter work the same for every viewer, whatever their access to
+the `SMS_Chat` group (see [Permissions](#permissions)).
 
-### Inbound + "real-time"
+Values are written to the custom value table directly
+(`CRM_Core_BAO_CustomValueTable::setValues`), never by saving the activity
+again, so attribution does not fire a second round of activity hooks
+(logging, "activity edited" rules). Attribution is written by:
 
-- Inbound arrives via the **unauthenticated** public route
-  `civicrm/sms/callback?provider_id=N` → `processInbound()`: fuzzy
-  `phone_numeric LIKE` match (US-centric, strips leading 1s, first row wins),
-  and **creates a junk Individual contact** (`{digits}@mobile.sms`) when no
-  match. These are pre-existing core behaviors; the chat consumes their
-  output.
-- `hook_civicrm_inboundSMS` fires pre-activity (no activity id);
-  `hook_civicrm_postCommit` on Activity create is the reliable "new inbound
-  exists" signal server-side.
-- **CiviCRM has zero push infrastructure** (no SSE/WebSocket anywhere in core
-  or contrib here). Core's own precedent for live updates is polling with a
-  focus guard (civiimport's Monitor.tpl: `setInterval` + `document.hasFocus()`).
-  So: the chat polls. See §6.
+- **Incoming messages**, in the webhook request (see
+  [Incoming messages](#incoming-messages)).
+- **Chat sends.** `SmsChat.send` knows the line: the parent `SMS` activity is
+  created with the fields set, and they are written to the provider's
+  `SMS delivery` activity afterwards. The line number is the one the provider
+  reports through `fromNumberFor($to)` when it has that method
+  (com.blackbricksoftware.twiliosms); otherwise it is the line's first number,
+  which is exact for a one-number line.
+- **Other outbound** (core's SMS forms, mailings and reminders) is not
+  attributed: the provider chooses the sender internally and the delivery
+  activity does not record it. These messages show under the Unknown filter.
 
-### Frontend wiring (the load-bearing details)
+There is no backfill. When reading history, an inbound message without
+custom fields falls back to a leading `From: … To: …` block in its details,
+and to the activity's `phone_number` for the sender.
 
-- `hook_civicrm_tabset` on `civicrm/contact/view`; tab entry MUST have an
-  `id` (org.civicrm.contactlayout does `array_column(..., 'id')` and silently
-  drops id-less tabs). The hook is also invoked by ContactLayout's editor with
-  `contact_id = 0, caller = 'ContactLayout'` — handler must tolerate that and
-  skip per-contact work.
-- Tab content = jQuery-UI AJAX load of our route with `snippet=json`. Scripts
-  reach the response ONLY from the `ajax-snippet` resource region
-  (`CRM_Core_Page::addAjaxResources`), and `scriptUrls` are deduped by src —
-  the bundle executes once per page load even if the tab is closed/reopened.
-  `addScriptFile` does NOT auto-pick the region: pass
-  `region = CRM_Core_Resources::isAjaxMode() ? 'ajax-snippet' : 'html-header'`.
-- **ESM bundles do not load through the AJAX tab path** (core TODO skips
-  `esm` snippets). The Vue build must be **IIFE**, not ESM.
-- Tab close destroys the panel DOM (`crmSnippet destroy` → `crmUnload`).
-  **Solution to both the once-only-script and the teardown problem: Vue 3
-  `defineCustomElement`.** The bundle registers `<sms-chat>` once;
-  the custom element auto-upgrades every time the tab panel HTML is
-  (re)injected, and `disconnectedCallback` gives us free cleanup (stop the
-  poll timer) when the tab is torn down. This is also the closest thing to a
-  core precedent (chart_kit's native custom elements).
-- `CRM.api4()` JS client: session-authenticated, requires
-  `X-Requested-With: XMLHttpRequest` (jQuery sets it; raw fetch doesn't), has
-  a **batch form** (`CRM.api4({a: [...], b: [...]})` = one HTTP request),
-  `checkPermissions` cannot be disabled by the client. We use it for
-  everything — no bespoke JSON routes.
-- No Vue anywhere in this stack today; we're the first, with a committed
-  `dist/` so installs need no node.
-
----
-
-## 2. Extension layout
-
-```
-civicrm-sms-chat/                       (repo root = ext root)
-├── info.xml                            key sms_chat, file "sms_chat"
-│                                       mixins: menu-xml@1.0.0, scan-classes@1.0.0, smarty@1.0.3
-│                                       <upgrader>CRM_SmsChat_Upgrader</upgrader>
-├── sms_chat.php                        container hook only (community style)
-├── sms_chat.civix.php
-├── CRM/SmsChat/
-│   ├── Page/Chat.php                   CRM_Core_Page: cid retrieve, resources, vars
-│   └── Upgrader.php                    empty modern-base stub
-├── Civi/Smschat/
-│   ├── Tab/ChatTab.php                 hook_civicrm_tabset subscriber
-│   └── Service/
-│       ├── Lines.php                   provider rows -> [{id, title, from}] (parses api_params)
-│       ├── Conversation.php            thread query + message DTO normalization
-│       ├── Composer/Sender.php         the actual send (provider direct, PEAR_Error surfaced)
-│       └── DevGuard.php                env-driven dev send protection (§7)
-├── Civi/Api4/
-│   ├── SmsChat.php                     AbstractEntity
-│   └── Action/SmsChat/
-│       ├── GetContext.php              phones/consent/lines/permissions for the header state
-│       ├── GetMessages.php             thread page + poll cursor
-│       └── Send.php                    send one message
-├── xml/Menu/sms_chat.xml               civicrm/contact/view/sms_chat -> CRM_SmsChat_Page_Chat
-├── templates/CRM/SmsChat/Page/Chat.tpl  <sms-chat ...></sms-chat> mount point only
-├── ui/                                 Vue 3 + Vite source (not shipped to prod path)
-│   ├── package.json / vite.config.js   build -> ../dist, format IIFE, custom element mode
-│   └── src/…                           SmsChat.ce.vue, MessageList, Bubble, Composer, LinePicker
-├── dist/                               committed build artifacts (smschat.js, smschat.css)
-├── tests/phpunit/                      community-style e2e bootstrap (cv php:boot full)
-├── composer.json                       type civicrm-ext, metadata + test script
-└── README.md
-```
-
-## 3. The tab
-
-`Civi\Smschat\Tab\ChatTab` subscribes to `hook_civicrm_tabset`:
-
-- `$tabsetName === 'civicrm/contact/view'` only.
-- Tolerates ContactLayout's editor call (`contact_id = 0`): registers the tab
-  entry with no per-contact work, skips when `!empty($context['caller'])`
-  where expensive.
-- Entry: `id: 'sms_chat'`, `title: 'SMS Chat'`, `icon: 'crm-i fa-comments'`,
-  `weight` near Activities, `url: CRM_Utils_System::url(
-  'civicrm/contact/view/sms_chat', "reset=1&cid={$cid}")`, no `class` (plain
-  `CRM.loadPage`), `contact_type` unset (all types — orgs text too).
-- Visibility: shown when the user can view the contact. **The tab always
-  shows** — "no valid mobile number" is a state the UI explains, not a reason
-  to hide the tab (explicit requirement). No count badge in v1 (a per-contact
-  unread query on every summary load isn't worth it yet).
-- Send capability is a separate, in-tab concern (`send SMS` permission +
-  consent checks) reported by `SmsChat.getContext`.
-
-## 4a. Line attribution — first-class, owned by this extension
-
-Requirement: staff must be able to view ONE line's conversation with the
-contact (a program's staff care about their own line) AND the full merged feed
-(client navigation wants everything). Parsing `details` HTML forever is not a
-data model, so:
-
-**Storage: a managed custom group `SMS_Chat` on activities** (extends
-`Inbound SMS`, `SMS delivery`, `SMS` — by `:name`), fields:
-- `line_number` (the org-side number: To for inbound, From for outbound)
-- `peer_number` (the contact-side number actually used)
-
-**Line identity (generic):** a "line" is an active `SmsProvider` row. Its
-display name is the provider's `title` — that IS the generic "name of the
-phone number" (installs already label their providers: "Youth line +1555…",
-"Support line", etc.). Its number(s) are resolved by a `LineResolver`:
+### Line resolvers
 
 ```php
-interface LineResolver {
-  public function providerNumbers(array $providerRow): array;  // config -> numbers
-  public function inboundNumbers(): ?array;                    // webhook ctx -> [to, from]
+interface LineResolverInterface {
+  public function supports(array $provider): bool;          // SmsProvider row
+  public function providerNumbers(array $provider): array;  // numbers it sends from
+  public function inboundNumbers(\CRM_SMS_Provider $provider, \CRM_SMS_Message $message): ?array; // ['to' => ?string, 'from' => ?string]
 }
 ```
 
-Shipped: `TwilioLineResolver`, for rows named `com.blackbricksoftware.twiliosms`
-or `org.civicrm.sms.twilio` (parses `From=` out of `api_params` the way
-`com.blackbricksoftware.twiliosms` does: a repeated key's last value wins, an
-exact `From` beats other spellings, `|`-separated pools; reads To/From from the
-inbound webhook request). A Messaging Service row (`MessagingServiceSid=`)
-has no numbers to parse: list them in `From=` too, so the line has numbers
-and inbound messages to them are attributed. Other
-providers: a dispatched event (`sms_chat.resolvers`) lets any extension
-supply a resolver for its provider; unresolvable providers degrade gracefully
-(line = provider title, no number badge, inbound untagged). Adding provider
-support never touches this extension's core.
+`TwilioLineResolver` handles rows named `com.blackbricksoftware.twiliosms`
+and `org.civicrm.sms.twilio`. It reads `From` from `api_params` the way
+com.blackbricksoftware.twiliosms does (each line split at its first `=`, a
+repeated key keeps its last value, an exact `From` before other spellings)
+and splits a `|`-separated list into several numbers, which
+`org.civicrm.sms.twilio` accepts (com.blackbricksoftware.twiliosms 0.2 and
+later send from one). Both providers pass `$to = NULL` to
+`processInbound()`, so it reads To/From of an incoming message from the
+webhook request through the provider's `retrieve()` (never aborting on a
+missing key), and returns nothing when To is missing.
 
-Written by:
-- **Inbound**: two-step within the webhook request:
-  `hook_civicrm_inboundSMS` recovers To/From via the resolver and stashes
-  them (the hook fires pre-activity, no id yet); then `hook_civicrm_post` on
-  the just-created `Inbound SMS` activity writes the custom fields.
-  Optionally (setting `sms_chat_details_preamble`, default ON) also prepends
-  the human-readable `From/To + <hr>` preamble to `details`, so the plain
-  activity list stays informative for staff who never open the chat tab.
-- **Outbound via chat**: `SmsChat.send` knows the provider — writes the
-  custom fields on the parent `SMS` and on the provider-created
-  `SMS delivery` (located by SID) directly. For a pool line the number is
-  the one the provider will use: `com_blackbricksoftware_twiliosms::fromNumberFor()`
-  (a recipient always gets the same number of the pool); providers without
-  it give the line's first number.
-- **Outbound via core mass/send forms**: not attributable at creation time
-  from a post hook (the provider picks From internally, possibly from a
-  pool, and the delivery activity doesn't record it) — stays untagged, shown
-  as line-unknown. Accepted.
-- **No backfill.** Historical data renders as-is; whatever attribution can be
-  read at display time is shown, unknown stays unknown. (Install-specific
-  detail formats are not this extension's business.)
+Other providers add a resolver on the `sms_chat.resolvers` event:
 
-**Sender display (product decision):** every bubble shows WHO — outbound bubbles
-carry the sending staffer's display name (the activity's source contact),
-inbound carries the contact's name. `getMessages` joins the source contact
-display name into the DTO (`senderName`).
-
-**UI**: header gains a line filter — `All | <provider title> | ...` chips
-built from `getContext.lines`, with an implicit "unknown" bucket in All.
-Filter is a VIEW control, not a security boundary (decided: no new
-permission model — activity visibility and `send SMS` are the whole story).
-The composer's line picker and the filter are independent controls.
-
-## 4. The API4 surface (server)
-
-All chat traffic is three custom API4 actions on a `SmsChat` entity. Internal
-reads use `Activity::get(TRUE)` etc. **with permission checks on**, so ACLs —
-including any install-level activity ACL extensions — apply to chat
-exactly as they do to the activity list.
-
-### `SmsChat.getContext` (contactId)
-One call that tells the UI everything it needs to render the header and
-decide composer state:
-- contact display name + all mobile phones (`Phone.get`: id, phone,
-  phone_numeric, is_primary), plus consent flags (`do_not_sms`, `is_deceased`)
-  and a computed `canSms` + machine-readable `blockers[]`
-  (`no_mobile` | `do_not_sms` | `deceased` | `no_permission` | `no_provider`).
-- lines: active providers as `[{id, title, from}]` — `from` parsed from
-  `api_params` (`From=+1...`; `|`-separated pools returned as arrays). Sorted
-  default-first; remembers nothing server-side (the UI persists last-used line
-  per contact in localStorage).
-- `maxChars` (460), current user's `send SMS` permission.
-
-### `SmsChat.getMessages` (contactId, sinceId = null, limit = 50)
-The thread, oldest-first, as normalized DTOs:
-
-```
-{ id, direction: 'in'|'out',
-  body,                       // cleaned text (defensive preamble strip, HTML-decoded)
-  line,                       // org-side number: SMS_Chat.line_number, else null
-  lineTitle,                  // provider title when the number maps to a known line
-  peer,                       // contact-side number when known
-  at,                         // activity_date_time
-  sid,                        // provider message id from result, when present
-  senderContactId,            // 'out': the staff source contact; 'in': the contact
-  senderName,                 // display name of the above — every bubble shows WHO
-  kind: 'message'|'tapback'   // tapback detection: "👍 to «…»" / "Removed … from «…»"
-}
+```php
+Civi::dispatcher()->addListener('sms_chat.resolvers', function ($event) {
+  $event->resolvers[] = new MyProviderLineResolver();
+});
 ```
 
-Optional `line` param filters server-side (matches `SMS_Chat.line_number`;
-`line = null` + `onlyUnknown` flag covers the unknown bucket). The UI's All
-feed is the unfiltered call.
+Anything that does not implement the interface is dropped, and a failing
+listener is logged without losing the resolvers registered before it. A
+provider without a resolver still works as a line: it is named by its title,
+has no numbers, and its incoming messages are not attributed.
 
-Query: `Activity.get` where `activity_type_id:name IN ('Inbound SMS',
-'SMS delivery')`, target CONTAINS contactId (`CONTAINS`, not `=` — API4
-deprecation), `is_deleted = 0`, order `activity_date_time, id`. With `sinceId`
-set, only rows `id > sinceId` — the poll is a cheap incremental fetch, not a
-re-download.
+## Incoming messages
 
-Normalization handles the two inbound `details` formats (bare body vs
-`From/To + <hr>` preamble from `InboundMessageDetails`) and extracts the To
-number as the inbound `line`. Outbound line attribution for history is
-unknown (nothing records which provider sent an existing `SMS delivery`);
-going forward our own sends stamp it (below).
+The provider's `inbound()` calls `CRM_SMS_Provider::processInbound()`, which
+fires `hook_civicrm_inboundSMS`, attaches the message to a contact (creating
+one when no phone matches) and records the `Inbound SMS` activity, with the
+message body as `details` and the sender as `phone_number`. The chat shows
+whatever contact core chose.
 
-### `SmsChat.send` (contactId, providerId, text)
-- Permission: `send SMS` (also declared in the action's `getPermissions`).
-- Validates: text non-empty, ≤460 chars; consent + mobile via the same
-  eligibility rules as core (`do_not_sms`, `is_deceased`, mobile with
-  phone_numeric; primary mobile first). We do NOT pass a raw `To` that
-  bypasses consent — the number always comes from the contact's validated
-  mobile.
-- DevGuard check (§7) before anything touches Twilio.
-- Creates the parent activity via API4: `Activity.create` with
-  `activity_type_id:name = 'SMS'`, source = logged-in contact,
-  `status_id:name = 'Completed'`, `details` = text, `subject` =
-  `SMS Chat via {line title} ({from})` — the subject is our forward-going
-  line attribution AND makes chat sends self-documenting in the activity list.
-- Sends via the provider directly (`CRM_SMS_Provider::singleton(['provider_id'
-  => ...])->send(...)`) with the params `sendSMSMessage` would have injected
-  (`To`, `contact_id`, `parent_activity_id`), then **checks
-  `is_a($result, 'PEAR_Error')`** (and catches what the provider throws) and
-  throws a real API4 exception with the provider's message on failure — the
-  one behavior core's path can't give us. The provider is loaded before
-  anything is recorded.
-  On failure the parent activity is deleted again (no phantom "sent" record;
-  the UI shows the error on the bubble instead).
-- Adds the `ActivityContact` target row (record type Targets) exactly as
-  `sendSMSMessage` does.
-- Returns the new message DTO (from the `SMS delivery` activity the provider
-  created — fetched by SID) so the UI can reconcile its optimistic bubble.
+`InboundLineTaggerSubscriber` has three listeners for one message:
 
-## 5. The Vue app
+1. **`hook_civicrm_inboundSMS`, priority 10.** Asks the resolvers for the
+   message's To/From, using the provider that is handling the webhook, and
+   keeps them for the request. The message is not changed.
+2. **`hook_civicrm_inboundSMS`, priority -1000**, after every other listener,
+   including extensions' hook functions (core dispatches those at -100).
+   Notes the sender as it now stands, which is what `processInbound()`
+   records as `phone_number`. With `sms_chat_details_preamble` on and the To
+   number known, it rewrites the body to
+   `<p>From: …<br />To: …</p><hr /><p>…</p>` (every value escaped, the body's
+   line breaks as `<br />`). Core stores that body as the activity's details.
+   Running last means other handlers see the message as received. A body
+   that already starts with a From/To block in that shape naming the same
+   line, written by another handler, is left as it is (`Preamble::present()`):
+   wrapping it again would show the inner block as text in the chat. A block
+   naming another number is wrapped like any other text.
+3. **`hook_civicrm_post`** on the new `Inbound SMS` activity whose
+   `phone_number` is that sender: writes `line_number` (To) and
+   `peer_number` (From) to the custom fields. Any other activity created in
+   the request is left alone.
 
-- **Vue 3 + Vite**, `ui/` source, built as **IIFE** (`format: 'iife'`, ESM is
-  a dead end through the AJAX tab pipeline) in **custom element mode**:
-  `defineCustomElement(SmsChat)` → `customElements.define('sms-chat', ...)`.
-  Shadow DOM gives us style isolation from crm-* CSS both ways; the component
-  carries its own styles (injected into the shadow root by the CE build).
-- `dist/` is committed (marked `linguist-generated -diff` so it stays out of
-  diffs), because Packagist packages a tag's tree: a tag without `dist/`
-  installs without the UI. Release = build, commit, bump, tag, push — the
-  same flow as every other extension. No node in any deploy path.
-- Mounting: `Chat.tpl` is one line — `<sms-chat contact-id="{$contactId}">`
-  — so remounting is automatic on every tab open, and the poll timer dies in
-  `disconnectedCallback` on tab close. No `crmLoad` choreography needed.
-- Data via `window.CRM.api4` (already on the page; sets the required
-  X-Requested-With header, returns a real Promise). Initial load is one
-  batched call: `{context: ['SmsChat','getContext',...], messages:
-  ['SmsChat','getMessages',...]}`.
+Each step catches its own failures and logs them; tagging never stops the
+message from being recorded.
 
-UI (the Google Messages feel):
-- Header: contact name + mobile number; line picker (one entry per active
-  provider, shows `title (number)` when the resolver knows the number),
-  collapsed when only one line exists; last-used line per contact remembered
-  in localStorage.
-- Thread: day separator chips; inbound bubbles left/neutral, outbound right/
-  accent; timestamp + line badge subtle under each bubble; tapbacks rendered
-  as small inline chips rather than full bubbles; auto-scroll to bottom,
-  preserved scroll position when reading history; "new messages" pill when
-  scrolled up and something arrives.
-- Composer: autogrow textarea, Enter sends / Shift+Enter newline, live
-  460-char counter (turns warning near limit), disabled with an explanatory
-  banner when `canSms` is false ("No mobile number on file", "Contact has
-  Do Not SMS set", "You don't have the send SMS permission", "SMS is not
-  configured"), per requirement: the tab is always there, the UI explains
-  the blocker.
-- Sending: optimistic bubble in `pending` state → reconciled with the real
-  DTO on success → `failed` state with the Twilio error + retry affordance on
-  failure.
+## Permissions
 
-## 6. Real-time = polling (deliberately)
+There is no new permission model.
 
-- `SmsChat.getMessages(contactId, sinceId)` every **5s while
-  `document.visibilityState === 'visible'`**, paused otherwise (core's own
-  civiimport pattern, upgraded from hasFocus to visibility). Incremental by
-  `sinceId` — each tick is one tiny query returning usually zero rows.
-- Poll lifecycle owned by the custom element: start on `connectedCallback`,
-  stop on `disconnectedCallback`.
-- Each poll is a full Civi bootstrap (~the same cost as any admin AJAX);
-  5s × one open contact tab is well inside comfortable territory. If this
-  ever needs to get cheaper: a `getLatestId` micro-action, or long-poll. SSE/
-  WebSockets stay out of scope — there is no precedent or infrastructure for
-  them in this stack, and polling at 5s IS the messages-web experience in
-  practice.
-- Future (noted, not v1): `hook_civicrm_postCommit` listener on Inbound SMS
-  writing a per-contact "last inbound id" cache to make the poll a
-  Redis-cache hit instead of a DB query; browser Notification API for
-  background pings.
+- The tab is added for every contact; the page refuses users who cannot view
+  the contact.
+- `SmsChat.send` requires `send SMS`; the other actions require
+  `access CiviCRM`.
+- `getMessages` and `send` refuse, with an authorization error, a user who
+  cannot view the contact. `send` checks this before anything else, so no
+  refusal text (which may name the number) reaches such a user. `getContext`
+  reads the contact and its phones with permission checks, so for such a user
+  it fails as "not found".
+- Thread reads use API4 with permission checks, so activity ACLs apply to the
+  thread exactly as they do to the activity list. Senders' display names are
+  read without checks, so a message always says who sent it.
+- The `SMS_Chat` values (line and contact number) of the messages shown are
+  read without permission checks, as are the ids of a line's messages for the
+  line filter, so line labels and line chips work for every viewer who can
+  see the messages, whatever their access to that custom group. They only
+  name the line and the contact's number of a message the viewer can already
+  see; which messages are shown, and in which pages, is decided by the
+  permission-checked query alone. `canFilter` only reflects whether the
+  custom fields are active.
+- The allowed-recipients list is returned only to users with `send SMS`;
+  others get its length.
+- The line filter is a view control, not a security boundary.
+- As with any API4 action, server-side calls with `checkPermissions` off skip
+  these checks.
 
-## 7. Dev safety (non-negotiable, learned from the mail work)
+## API
 
-A dev/staging install restored from production carries **live SMS provider
-credentials**, and nothing in CiviCRM core redirects SMS the way dev mail
-gets redirected. Generic solution — proper extension settings (usable by any
-install, pinnable via `$civicrm_setting`/env by installs that do
-config-as-code):
+Three API4 actions on `SmsChat`; the UI uses nothing else. Parameters are
+declared without PHP types (documented with `@var`) and cast in `_run()`, so
+a missing or malformed value is an API error rather than a PHP error.
 
-1. **Send guard in `SmsChat.send`** (our path, always), driven by two
-   settings:
-   - `sms_chat_allowed_recipients` (comma-separated E.164 numbers and/or
-     prefixes): when non-empty, sends to anything else are refused with a
-     clear error.
-   - `sms_chat_environment_lockdown` (default TRUE): when
-     `CRM_Core_Config::environment()` is not 'Production' (core's own
-     environment setting), deny-all unless the recipient matches the
-     allowlist — dev can send, but only to allowlisted numbers.
-   - Both env-loadable (`CIVICRM_SMSCHAT_ALLOWED_RECIPIENTS`,
-     `CIVICRM_SMSCHAT_ENVIRONMENT_LOCKDOWN`) for installs that pin config
-     from the environment.
-2. **Test mode** (`sms_chat_test_mode`): the send pipeline records the `SMS`
-   and `SMS delivery` activities exactly as a real send would (result
-   `TEST-…`) and never calls the provider — the full UI loop is testable with
-   zero provider traffic. (Replaces the earlier "mock provider row" idea:
-   CiviCRM resolves provider classes from extension keys, which would have
-   forced a class named after our key inside the hooks file.)
+### `getContext(contactId)`
 
-**Standing rule: no text messages are sent — by test, by accident, by any
-path — until the safeguards above exist; live-send testing then targets an
-allowlisted test number only.** Inbound flow is testable locally by POSTing to
-`civicrm/sms/callback?provider_id=N`; with `com.blackbricksoftware.twiliosms`
-the request needs a valid `X-Twilio-Signature` for the site's webhook secret.
+One call with everything the header and composer need (`result[0]`):
 
-Outside `Production`, a number must be allowed by both this extension's
-settings and the SMS provider's own (`com.blackbricksoftware.twiliosms` has
-its own allowed-recipients list, lockdown and test mode).
+| Field | Meaning |
+|---|---|
+| `contact` | `{id, displayName, contactType}` |
+| `phones` | Usable mobiles, primary first: `[{id, phone, numeric, isPrimary}]` (phone type Mobile, non-empty `phone_numeric`) |
+| `recipient` | The number a send goes to: the first usable mobile, as `PhoneNumber::recipient()` writes it (below); `null` without one |
+| `allPhones` | Every phone, so the UI can explain a missing Mobile: `[{id, phone, type, location, isPrimary, isMobile}]` |
+| `lines` | `[{id, title, numbers[], isDefault}]` |
+| `canSms`, `blockers` | Whether a send can go, and if not why (see [Recipient checks](#recipient-checks)) |
+| `optOut` | `{at, keyword, lineTitle}` when the contact has opted out, else `null` |
+| `sharedWith` | `{count, visible: [{id, displayName}]}`: other contacts with the same number |
+| `maxChars` | 460 (core's `CRM_SMS_Provider::MAX_SMS_CHAR`) |
+| `sendMode` | `live` or `test` |
+| `lockdown` | `{active, environment, allowed[], allowedCount}` |
+| `canFilter` | Whether line filtering works: the `SMS_Chat` custom fields are active. The same for every viewer |
+| `now` | The server's time, `YYYY-MM-DD HH:MM:SS`, on the same clock as message times |
+| `viewer` | `{contactId, displayName}` of the logged-in user |
 
-## 8. Known constraints, accepted
+### `getMessages(contactId, sinceId?, beforeId? + beforeAt?, limit = 50, lineId?, changedSince?)`
 
-- **Outbound history has no line attribution** (pre-extension data), and
-  core mass sends stay untagged going forward (§4a). The thread shows line
-  badges when known; unknown-line messages appear in the All feed.
-- **Inbound contact matching is core's fuzzy LIKE** — wrong-suffix matches
-  and junk `{digits}@mobile.sms` contacts are upstream behaviors the chat
-  displays but doesn't cause. A proper E.164 `hook_civicrm_inboundSMS`
-  matcher is a candidate follow-up, not v1.
-- The chat doesn't show delivery status. `com.blackbricksoftware.twiliosms`
-  marks an undelivered or failed message's `SMS delivery` activity
-  Unreachable; the bubble doesn't reflect it yet. Our send-time failure check
-  catches API-level rejects, which is what actually bites.
-- One thread per contact with a line FILTER (§4a), not separate threads.
-- No read/unread state in v1 (activities have no read flag; inventing one
-  means schema + cross-user semantics — a follow-up if the tab needs a badge).
+The thread, oldest first:
 
-## 9. Build order
+- **No cursor:** the newest `limit` messages (1 to 500).
+- **`beforeId` + `beforeAt`:** the newest `limit` messages strictly before
+  that (date, id). The cursor is the pair, because ids do not follow
+  `activity_date_time` (imports, back-dated activities, edited dates).
+- **`sinceId`:** every message with a greater id, uncapped. This is the poll.
+  With `changedSince`, it also returns rows whose `modified_date` is at or
+  after `changedSince` less 120 seconds: rows the client already holds whose
+  status changed, and rows committed after a row with a higher id. The client
+  merges by id. `changedSince` is ignored without `sinceId`, and an
+  unreadable date is an API error.
+- **`lineId`:** one line's messages, or `0` for Unknown. A row belongs to
+  the line whose numbers include its `line_number`, or, for an inbound row
+  without one, the To of its details preamble. Unknown is the exact
+  complement of the current lines' chips: every row not attributable to a
+  current line, including rows on retired numbers. A line with no numbers
+  returns nothing. `lineId` is ignored when the custom fields are not
+  active.
 
-1. **Scaffold** — info.xml, civix file, hooks file, empty subscribers, menu
-   route, page + tpl, tab appears with a static mount point. Installable via
-   `./infra/scripts/ext install`.
-2. **Read-only thread** — GetContext + GetMessages actions, Vue app renders
-   the real history for a contact (verifiable against any contact with a long
-   real conversation, tapbacks and all), with sender names and the
-   line filter over whatever attribution exists.
-3. **Line attribution** — SMS_Chat custom group (managed), LineResolver
-   (Twilio impl + resolver event), inbound tagging subscribers, optional
-   details preamble setting.
-4. **Send** — Sender service + Send action + send guard settings + mock
-   provider; composer goes live in dev against test mode. First live send
-   only to an allowlisted test number.
-5. **Real-time + polish** — polling, optimistic sends, failure states, new
-   message affordances, day grouping, blocker banners.
-6. **Hardening + ship** — e2e tests (community-style bootstrap), README,
-   review, tag; publish toward the civicrm.org extension directory.
+The filter is applied in the query, so a filtered view pages like the full
+thread: a query without permission checks collects the ids of the line's
+messages that pass the same cursor, and the permission-checked query is
+limited to those ids. `countMatched` is the number of rows returned, plus one
+when older history exists (first and history pages), so the client reads
+"has more" as `countMatched > rows`.
 
-## 10. Roadmap (explicitly not v1)
+The query is `Activity.get` with an explicit inner join to `ActivityContact`
+(contact and Activity Targets record type in the WHERE clause, so a join the
+API declines fails the query instead of dropping the condition), the two
+activity types by name, and `is_deleted = 0`. The explicit join produces the
+same SQL on every supported core version. It does not select the `SMS_Chat`
+fields: their values for the returned rows are read in one more query, by
+id, without permission checks.
 
-- **Global inbox** — `civicrm/sms_chat` page: recent conversations across all
-  contacts, filterable by line (the Google Messages sidebar, for the client
-  navigation "see everything" use case at org level, not per contact).
-- Unread tracking + tab count badge; browser notifications.
-- E.164 inbound matcher.
-- Delivery status on bubbles (the `SMS delivery` activity's status).
+Each message is:
+
+```
+{ id, direction: 'in'|'out', body, line, lineId, lineTitle, peer, at, sid,
+  senderContactId, senderName, kind: 'message'|'tapback'|'empty',
+  status, undelivered, error, modified }
+```
+
+- `line` and `peer` are normalized numbers; `lineId` and `lineTitle` name the
+  current line that owns `line`.
+- `status` is the activity status name. `undelivered` is true for an outbound
+  row whose status is Unreachable (com.blackbricksoftware.twiliosms sets it
+  when Twilio reports the message undelivered or failed), and `error` is then
+  the activity's subject, where that provider records the reason.
+- `modified` is the row's `modified_date`, the client's `changedSince`
+  cursor.
+
+#### Reading `details`
+
+`details` comes in several shapes: plain text, a `From: … To: …` block
+followed by `<hr>` (with or without tags), and HTML from CiviCRM's rich-text
+editor when someone edits the activity. `Conversation::parseDetails()`:
+
+- removes a leading From/To block from inbound rows only (outbound text that
+  starts with "From:" is kept), and returns its numbers;
+- treats a row as HTML only when it starts with a block tag such as `<p>`,
+  or when its inbound preamble is written with tags. Then line-ending tags
+  become line breaks, a fixed list of known tags is removed, and entities are
+  decoded. Nothing else is treated as a tag, so "I <3 you" and "x<y" survive;
+- returns everything else as typed, and drops zero-width characters (keeping
+  a joiner between emoji).
+
+`kind` is `empty` when no text is left (a picture-only message: the provider
+records no text) and `tapback` when the whole message has the shape of an iOS
+reaction ("👍 to “…”", "Removed 👍 from “…”", "Liked “…”", and the
+localized "a"/"de"/"para" forms), which arrive as ordinary messages.
+
+### `send(contactId, providerId, text, clientRef?)`
+
+Sends one message and returns its DTO as `result[0]`; see
+[Sending](#sending). `clientRef` (at most 64 characters) identifies one typed
+message: the UI sends a UUID and reuses it on Retry.
+
+- A repeat of a `clientRef` for the same contact within 24 hours returns the
+  first message's DTO without sending again.
+- A repeat while the first attempt is still in progress fails with
+  `error_code` `in_progress` ("This message is already being sent.").
+- Refusals (blockers, the allowed list, the lockdown) fail with a message
+  meant for the user, and nothing is recorded. A provider failure removes the
+  parent activity and fails with the provider's message; the `clientRef` can
+  then be retried.
+- A successful send always returns a row: if the delivery cannot be read
+  back, one built from what the sender knows.
+
+## Sending
+
+`Sender::send()`:
+
+1. Trims the text; it must be non-empty and at most 460 characters (counted
+   in Unicode code points). It is sent literally: no tokens, no Smarty.
+2. With a `clientRef`, claims it under a lock (`Civi::lockManager()`, a
+   3-second wait): a finished result in the cache is returned as is; a busy
+   lock or a pending marker means `in_progress`; otherwise a pending marker
+   is stored for 10 minutes, so a request that died does not block the
+   reference for long.
+3. Checks the line exists, reads the contact's state without permission
+   checks (the action has already checked `send SMS` and contact
+   visibility), and refuses on any contact blocker (all but `no_permission`,
+   `not_allowed` and `locked_down`); then asks `RecipientGuard`, which gives
+   its own reason.
+4. Loads the provider before anything is recorded: it is asked which number
+   the message leaves from. Outside test mode, a provider that cannot be
+   loaded fails the send.
+5. Creates the parent `SMS` activity (source: the logged-in contact; target:
+   the contact; subject `SMS Chat via <line title>`, or
+   `SMS Chat via <line title> (test mode, not sent)`; the line fields set).
+6. Calls the provider's `send()` directly with the parameters core would pass
+   (`To`, `contact_id`, `parent_activity_id`, `provider_id`,
+   `activity_subject`). In test mode it calls nothing and uses `TEST-…` as
+   the message id. A thrown exception or a returned `PEAR_Error` fails the
+   send: the parent activity is deleted, the client reference released, the
+   error logged, and the provider's message returned to the UI.
+7. From here on the message has gone, so nothing reports a failure (a retry
+   would text the person again). It finds the provider's `SMS delivery`
+   activity (created after the parent, targeting the contact, with the
+   message id as its result) and writes the line fields to it; a provider that
+   records none, and test mode, get one recorded here. A failure in this step
+   is logged.
+8. Stores the result under the `clientRef` for 24 hours and returns it.
+
+Core's `CRM_Activity_BAO_Activity::sendSMSMessage()` is not used because a
+provider that returns a `PEAR_Error` instead of throwing (as
+`org.civicrm.sms.twilio` does) is reported as a success there, and a chat
+must show the failure. (`sendSMS()` is deprecated since 5.71.)
+
+Refusals are `CRM_Core_Exception`s with `show_detailed_error`, so core's
+API4 endpoint passes their message to users without `view debug output`.
+The `in_progress` refusal also carries `validation` data, which makes the
+endpoint return its `error_code`; the UI matches either the code or the
+message.
+
+### Recipient number
+
+`PhoneNumber::recipient()` turns the first usable mobile into the number a
+message goes to:
+
+- written with a leading `+`: `+` and its digits, as written;
+- 10 digits: a North American number, `+1` is added;
+- anything else: `+` and its digits (so 11 digits starting with 1 keep their
+  country code).
+
+The caller cannot choose a number: it always comes from the contact's
+record, so consent checks cannot be bypassed.
+
+### Recipient checks
+
+`blockers` lists, in this order, every reason a send cannot go:
+
+| Blocker | Meaning |
+|---|---|
+| `no_permission` | The user lacks `send SMS` |
+| `no_provider` | No line |
+| `deceased` | The contact is deceased |
+| `do_not_sms` | The contact is set to "Do not SMS" |
+| `no_mobile` | No phone of type Mobile with a number (core only texts Mobile phones) |
+| `deleted` | The contact is in the trash (core would file a reply on another contact) |
+| `not_allowed` | The allowed-recipients list is set and the number is not on it |
+| `locked_down` | The lockdown is in force, the list is empty and test mode is off |
+| `opted_out` | The contact's latest keyword reply is an opt-out |
+
+The composer shows each one before Send; `send` enforces the same rules.
+
+### Opt-outs
+
+Twilio recognises the opt-out keywords STOP, STOPALL, UNSUBSCRIBE, CANCEL,
+END, QUIT, REVOKE and OPTOUT, but blocks only the number (or Messaging
+Service) the reply was sent to, and still forwards the message to the
+webhook. A site
+with several lines must not text the person from another one, so `opted_out`
+blocks every line until the contact replies START, YES or UNSTOP.
+
+A message counts when its whole text, trimmed and case-insensitive, is one of
+the keywords. A first filter in SQL reads the contact's `Inbound SMS`
+activities whose details are at most 400 characters and contain one of the
+keywords as a substring, newest first, in batches of 50 (each batch strictly
+before the last row of the previous one, by date and id). Each row is then
+parsed as above. The first batch that holds an exact keyword decides: its
+newest keyword message, opt-out or opt-in. When the rows run out without
+one, the contact has not opted out. The check therefore covers the whole
+history, however many other replies match the filter. The line is the
+message's `line_number`, or the To of its preamble. The check reads without
+permission checks, so the block holds for every user.
+
+### Shared numbers
+
+Core files a reply on a contact whose phone ends with the sender's number.
+When the recipient's number is also on other contacts (duplicates,
+households), a reply to a message sent from this contact's tab may be filed
+on one of them. `sharedWith` counts other contacts, not in the trash, with a
+phone whose digits end with the recipient's last 10 digits, and names up to
+25 of them that the viewer may see; the composer shows it as a banner with
+links. The count uses a leading-wildcard `LIKE` on `phone_numeric`, which
+cannot use an index; a failure is logged and reported as no shared contacts.
+
+## Non-production safety
+
+A copy of a production database carries the production provider
+credentials, and CiviCRM does not redirect SMS the way it can redirect mail.
+`RecipientGuard` applies, before anything reaches a provider:
+
+- **Allowed recipients** (`sms_chat_allowed_recipients`): numbers and
+  prefixes. When the list is set, nothing else is sent, in every environment
+  and in test mode. A number is allowed when its `+digits` form starts with
+  an entry's.
+- **Lockdown** (`sms_chat_environment_lockdown`, on by default): when the
+  CiviCRM environment is not `Production` and the list is empty, nothing is
+  sent unless test mode is on.
+- **Test mode** (`sms_chat_test_mode`): records the `SMS` and `SMS delivery`
+  activities (result `TEST-…`) and never calls the provider. Because it never
+  contacts a provider, it works on a locked-down site with an empty list.
+
+These guard only SMS Chat's own sends. Core's Send SMS action, SMS mailings
+and scheduled reminders call the provider's `send()` without passing through
+this extension, so only the provider's own checks apply to them
+(com.blackbricksoftware.twiliosms has an allowed list, lockdown and test mode
+of its own). A chat message must pass both.
+
+## Configuration
+
+Settings are ordinary CiviCRM domain settings, each env-loadable through its
+`CIVICRM_SMSCHAT_*` `global_name`. Core gives an environment variable
+precedence over `$civicrm_setting`, and both over the database; core reads an
+environment variable as a raw string, including an empty one.
+
+- **Booleans** (`Config::boolValue()`): blank means the setting's default;
+  `0`, `false`, `no` and `off` are off; anything else is on, so a mistyped
+  value never turns the lockdown off. A value that is not one of
+  `1/true/yes/on/0/false/no/off` is logged once per setting and request, and
+  System Status names it when it turns test mode on. This matches
+  com.blackbricksoftware.twiliosms.
+- **Allowed recipients** (`Config::recipientRestriction()`): split on commas,
+  semicolons and line breaks, never on spaces, because an entry may contain
+  spaces (`+1 500 555 0006`) and splitting would turn its country code into a
+  prefix that matches everything. Each entry is reduced to `+digits`. A value
+  with entries but no digits in any of them matches no number. The settings
+  page refuses entries with fewer than 4 or more than 15 digits, or with no
+  digits; a value from the environment never passes through the form, so it
+  is logged and reported by System Status instead.
+- **The settings page** shows each setting's description, shows booleans as
+  `boolValue()` reads them, and freezes any field whose value comes from the
+  environment or `$civicrm_setting`; saving leaves those unchanged.
+- **The CiviCRM environment** is core's `environment` setting
+  (Administer › System Settings › Debugging and Error Handling, or
+  `$civicrm_setting['domain']['environment']`); core has no environment
+  variable for it. An empty value counts as `Production`.
+
+## System Status checks
+
+`SystemCheckSubscriber` reports states in which the chat does not do what
+staff expect:
+
+| Check | Level | When |
+|---|---|---|
+| `sms_chat_test_mode` | Error in Production, warning elsewhere | Test mode is on |
+| `sms_chat_lockdown` | Notice | The lockdown is in force with an empty list and test mode off, so nothing is sent |
+| `sms_chat_custom_data` | Warning | The `SMS_Chat` group or one of its fields is missing or disabled |
+| `sms_chat_bundle` | Error | `dist/smschat.js` is missing |
+| `sms_chat_allowed_recipients` | Warning | Entries with fewer than 4 digits |
+| `sms_chat_allowed_recipients_unmatchable` | Warning | Entries with more than 15 digits, or a value with no digits |
+
+## Uninstall
+
+`hook_civicrm_uninstall` deletes the `sms_chat_*` settings, and the
+`smschat_*` rows from before the extension key was `sms_chat`. The
+`SMS_Chat` group and its data are kept (cleanup `never`); the group is
+released (no longer reserved) so an administrator can delete it. Uninstalling
+requires disabling first, which leaves the group and its fields inactive. If
+the group is kept, reinstalling matches it and its fields by name and makes
+them active and reserved again, with their data. The hook builds its service
+directly, because CiviCRM calls it while the extension is inactive. There is
+no upgrader and there are no schema changes.
+
+## The UI
+
+- **A custom element.** The tab body arrives through core's AJAX tab loader,
+  which only hoists scripts from the `ajax-snippet` region and skips ES
+  modules. The page adds the bundle there as a script URL; core's loader adds
+  a script URL to the page only once, so the bundle runs once per page. The
+  bundle is therefore an IIFE that registers `<sms-chat>` with Vue's
+  `defineCustomElement` (guarded against a second define). The element mounts
+  every time the tab's HTML is injected and unmounts, stopping its timers,
+  when the tab is destroyed. Its shadow root keeps its CSS and CiviCRM's
+  apart, and it uses a light colour scheme whatever the admin theme.
+- **Strings.** `addScriptUrl` does not scan a file for `ts()` calls, so the
+  page passes the bundle through core's `resources.js_strings` scanner and
+  adds the translations itself. Every UI string is a literal
+  `ts('…', {domain: 'sms_chat'})` in `ui/src/strings.js`. Dates and times use
+  CiviCRM's language (`CRM.config.lcMessages`).
+- **A missing bundle** is logged, and the tab says so. If the element is
+  still not defined ten seconds after the tab loads (the script failed), the
+  loading text is replaced by a failure message.
+- **The tab entry has an `id`** (`sms_chat`): org.civicrm.contactlayout drops
+  tabs without one, and calls the hook with `contact_id = 0` in its editor,
+  so the entry is built without per-contact work. Its weight (65) puts it just
+  before core's Activities tab (70).
+- **Data** goes through `CRM.api4` (session-authenticated; it sends the
+  `X-Requested-With` header core requires). The first load is one batched
+  request for the context and the newest page. The context is fetched again
+  when the chat becomes visible and after a form on the page saves (phones,
+  "Do not SMS"), so the header and blockers follow edits.
+- **Clock.** Message times are the site's wall-clock `activity_date_time`,
+  shown without time-zone conversion. Optimistic messages and the
+  Today/Yesterday labels use a clock started from the context's `now`, not
+  the browser's.
+- **Polling, not push.** CiviCRM has no push channel. The element polls
+  `getMessages(sinceId, changedSince)` every 5 seconds, one request at a
+  time, while the browser tab is visible and the chat panel is rendered (a
+  contact tab that is not selected stays in the page, hidden). On return it
+  polls at once. After a failed poll the delay doubles, up to 2 minutes. When
+  the session ends or access is withdrawn (HTTP 401/403), polling stops and
+  the chat asks for a reload.
+- **The poll cursor** is the highest id among rows the server returned for
+  the current view (first page, polls, filter reload), never a send result's
+  id: a reply stored just before the sent message has a lower id and must
+  still be fetched. `changedSince` is the latest `modified` among the rows
+  held, so status changes (a delivery later reported as undelivered) replace
+  the bubble in place.
+- **History.** A new view (the first load, a filter switch) opens at the
+  newest message. Older messages load in pages of 50 when the reader scrolls
+  up to the top (or presses "Load older messages"), keeping the scroll
+  position; scrolling done by the chat itself never loads history. A failed
+  history page or filter load shows a notice with Retry instead of clearing
+  the thread. A "new messages" pill appears when something arrives while the
+  reader is scrolled up.
+- **Lines.** Each line's colour follows its provider id (renaming a line or
+  changing the default does not recolour anything), from a palette in which
+  every colour reaches the WCAG AA ratio against white text. The filter chips
+  (All, one per line with numbers, Unknown) appear when there is more than
+  one line and `canFilter` is true; the composer's line picker appears when
+  there is more than one line. The picker remembers, in `localStorage` under
+  `smschat.lines.v2`, only a line the user chose; otherwise it follows the
+  current default.
+- **Sending** is optimistic: a pending bubble with its own `clientRef`,
+  replaced by the stored message, which moves below any message after it
+  that is dated earlier. A clear refusal marks it "Not sent" with the reason
+  and a Retry link; Retry moves it to the end of the thread with the current
+  time, since nothing was stored. No usable answer, or `in_progress`, makes
+  the chat check the thread once: a matching new outbound row settles it,
+  otherwise it is marked "May have been sent", and Retry reuses the
+  `clientRef` (leaving the bubble in place), so the server returns the
+  earlier result instead of sending again.
+- **The composer** counts characters as the server does (code points),
+  estimates SMS segments (GSM-7 or UCS-2), keeps the draft in
+  `sessionStorage` per contact, and shows the blockers and the test-mode,
+  allowed-list and shared-number banners.
+- **Accessibility.** Controls are labelled, filter chips use `aria-pressed`,
+  a live region announces new and sent messages, Enter does not send during
+  IME composition, and focus moves sensibly after Retry.
+- **`dist/` is committed** (and marked generated in `.gitattributes`): a
+  composer install takes a tag's tree, so the tag must carry the bundle, and
+  no deploy needs Node.
+
+## Testing
+
+- **PHP** (`composer test`, PHPUnit 12): unit tests that run without
+  CiviCRM. `tests/phpunit/bootstrap.php` stubs only the CiviCRM classes the
+  code under test touches, and `tests/phpunit/Fake/` holds fakes for the
+  configuration, cache, locks, log, dispatcher and providers, and for API4
+  get actions (each one recorded, with rows the test supplies). `FakeSender`
+  overrides `Sender`'s protected seams (lines, contact state, activity
+  records, cache, lock), so the send flow, idempotency and failure handling
+  are tested without a database. The tests cover settings parsing, the
+  recipient guard, recipient numbers, opt-out keywords and the opt-out scan,
+  details parsing and tapbacks, line filters and the thread queries, the
+  resolvers, inbound tagging, the managed custom fields and the System
+  Status checks.
+- **UI** (`cd ui && npm test`, `node --test`): the API client and the logic
+  in `ui/src/lib/` (merging and reconciling rows, the poll cursor and
+  backoff, error classification, segments, dates, colours and their
+  contrast, the remembered line, and the thread's scrolling and history
+  loading).
+- **CI** runs both, lints every PHP file on PHP 8.3, 8.4 and 8.5, checks
+  that `info.xml` and `ui/package*.json` agree on the version, and fails when
+  the committed `dist/` differs from a fresh build.
+
+## Known limitations
+
+- **Per-user time zones.** `activity_date_time` is a wall-clock value
+  written in the PHP time zone of the request that created the activity: the
+  sender's for chat messages, the site default for replies recorded by the
+  webhook. Where users have their own time zones (Standalone, Drupal),
+  messages sent by a user in another zone are stored in that zone, so they
+  show the wrong time and sort out of place against replies, and the history
+  cursor and day labels follow. Sites where every request uses one time zone
+  are unaffected.
+- Outbound history from before the extension, and outbound sent through
+  core's SMS forms, mailings and reminders, has no line; it appears under All
+  and Unknown.
+- Which contact an incoming message belongs to is decided by core's
+  inbound processing; the chat shows the result and warns about shared
+  numbers.
+- Delivery status shows only for providers that mark the `SMS delivery`
+  activity Unreachable.
+- A filtered first page or history page first reads, without a limit, the
+  ids of every message of that line (or of Unknown) in the contact's thread
+  before its cursor, so its cost grows with very long threads.
+- Core's tab loader fetches the bundle with a synchronous request the first
+  time the tab opens on a page.
+- A login page reached by redirect (HTTP 200, not JSON) is treated as no
+  usable answer, so polling backs off instead of stopping with "Reload the
+  page".
+- One thread per contact, with a line filter, rather than a thread per line.
+- No read/unread state: activities have no read flag.
+
+## Possible future work
+
+- A cross-contact inbox of recent conversations, filterable by line.
+- Unread tracking, a tab count badge and browser notifications.
+- Inbound contact matching by full international number, preferring the
+  contact last texted from that number.
+- Ordering and showing messages by a time-zone-independent column.
+
+## Build and release
+
+`cd ui && npm ci && npm run build` writes `dist/smschat.js` (Vite, IIFE,
+custom-element mode, styles inside the bundle, the `ts()` calls kept
+literal). The release workflow checks that the tag matches `info.xml` and
+`ui/package*.json`, runs the tests, rebuilds the bundle and fails if the
+committed copy differs, and attaches a zip holding one `sms_chat/` folder
+(without `ui/`, tests, CI files or `vendor/`). See README for the release
+steps.

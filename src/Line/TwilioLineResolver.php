@@ -8,21 +8,16 @@ namespace BlackBrickSoftware\CiviCRMSmsChat\Line;
  * org.civicrm.sms.twilio.
  *
  * - Both send from the `From` key of the provider's api_params
- *   (newline-separated `key=value` text). A `|`-separated value is a pool:
- *   com.blackbricksoftware.twiliosms always sends a given recipient from the
- *   same pool number and says which (fromNumberFor(), see Sender);
- *   org.civicrm.sms.twilio picks one at random.
+ *   (newline-separated `key=value` text). com.blackbricksoftware.twiliosms
+ *   says which number a message leaves from (fromNumberFor(), see Sender);
+ *   org.civicrm.sms.twilio also accepts a `|`-separated list and picks one
+ *   of its numbers at random.
  * - Their inbound() passes $to = NULL to processInbound, so
  *   CRM_SMS_Message->to is empty by the time hook_civicrm_inboundSMS fires;
  *   the webhook POST does carry To/From, readable through the provider's own
  *   retrieve().
  */
 class TwilioLineResolver implements LineResolverInterface {
-
-  /**
-   * @deprecated Use PROVIDER_NAMES; kept for code that referenced it.
-   */
-  public const PROVIDER_NAME = 'org.civicrm.sms.twilio';
 
   public const PROVIDER_NAMES = ['com.blackbricksoftware.twiliosms', 'org.civicrm.sms.twilio'];
 
@@ -73,10 +68,15 @@ class TwilioLineResolver implements LineResolverInterface {
     }
     // retrieve() exits the request on a missing REQUIRED param; pass FALSE so
     // an absent key is a NULL, never a hard failure inside a webhook.
-    return [
-      'to' => $message->to ?: ($provider->retrieve('To', 'String', FALSE) ?: NULL),
-      'from' => $message->from ?: ($provider->retrieve('From', 'String', FALSE) ?: NULL),
-    ];
+    $to = $message->to ?: $provider->retrieve('To', 'String', FALSE);
+    $from = $message->from ?: $provider->retrieve('From', 'String', FALSE);
+    $to = is_scalar($to) ? trim((string) $to) : '';
+    $from = is_scalar($from) ? trim((string) $from) : '';
+    // Without the number the message was sent to there is no line to record.
+    if ($to === '') {
+      return NULL;
+    }
+    return ['to' => $to, 'from' => $from !== '' ? $from : NULL];
   }
 
 }

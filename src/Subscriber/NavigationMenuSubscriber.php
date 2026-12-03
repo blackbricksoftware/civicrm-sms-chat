@@ -4,6 +4,7 @@ declare(strict_types = 1);
 namespace BlackBrickSoftware\CiviCRMSmsChat\Subscriber;
 
 use Civi\Core\Event\GenericHookEvent;
+use CRM_SmsChat_ExtensionUtil as E;
 use Symfony\Component\EventDispatcher\EventSubscriberInterface;
 
 /**
@@ -20,14 +21,13 @@ class NavigationMenuSubscriber implements EventSubscriberInterface {
     // The hook arg is named "params" (CRM_Utils_Hook::navigationMenu()), not "menu".
     $menu = &$event->params;
     _sms_chat_civix_insert_navigation_menu($menu, 'Administer/System Settings', [
-      'label' => ts('SMS Chat', ['domain' => 'sms_chat']),
+      'label' => E::ts('SMS Chat'),
       'name' => 'sms_chat_settings',
-      'url' => 'civicrm/admin/sms_chat',
+      'url' => 'civicrm/admin/sms_chat?reset=1',
       'permission' => 'administer CiviCRM',
       'operator' => 'OR',
       'separator' => 0,
     ]);
-    _sms_chat_civix_navigationMenu($menu);
   }
 
 }

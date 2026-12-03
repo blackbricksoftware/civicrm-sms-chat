@@ -2,3 +2,11 @@
 # carry it. Keep it out of diffs/PR views and language stats.
 dist/** linguist-generated=true -diff
 ui/package-lock.json linguist-generated=true -diff
+
+# Not part of an installed extension (composer dist installs honour these).
+/.github export-ignore
+/.gitattributes export-ignore
+/.gitignore export-ignore
+/ui export-ignore
+/tests export-ignore
+/phpunit.xml.dist export-ignore

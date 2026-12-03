@@ -6,21 +6,19 @@ use CRM_SmsChat_ExtensionUtil as E;
 /**
  * The SMS Chat tab body (civicrm/contact/view/sms_chat).
  *
- * Loaded as an AJAX snippet into the contact-summary tab panel by core's
- * jQuery-UI tab machinery (CRM.loadPage with snippet=json). The page itself
- * is deliberately empty: one <sms-chat> custom element in the template plus
- * the JS/CSS bundle. The Vue app (a custom element built with
- * defineCustomElement) auto-mounts whenever the panel HTML is injected and
- * tears itself down via disconnectedCallback when the tab is closed — no
- * crmLoad choreography.
+ * Core's contact-summary tabs load this page as an AJAX snippet (CRM.loadPage
+ * with snippet=json). The page is one <sms-chat> custom element (Chat.tpl)
+ * plus the bundle that defines it; the element mounts itself when the panel
+ * HTML is inserted and unmounts when it is removed.
  *
- * Resource region is the load-bearing subtlety: in snippet mode ONLY the
- * 'ajax-snippet' region is hoisted into the JSON response's
- * scriptUrls/styleUrls (CRM_Core_Page::addAjaxResources), where crm.ajax.js
- * dedupes by src so the bundle executes once per top-level page load.
- * addScriptFile/addStyleFile do NOT auto-pick that region (only
- * addVars/addSetting do), so it is passed explicitly. The bundle must be
- * IIFE — core skips 'esm' resources on this path (TODO in core).
+ * In snippet mode the bundle goes to the 'ajax-snippet' region as a script
+ * URL: CRM_Core_Page::addAjaxResources moves script URLs from that region into
+ * the response's scriptUrls, and crm.ajax.js adds each URL to the page only
+ * once. That path skips 'esm' resources, so the bundle is an IIFE.
+ *
+ * Unlike addScriptFile, addScriptUrl does not scan the file for ts() strings,
+ * so the bundle's strings are added here (core's cached scanner, the same one
+ * addScriptFile uses).
  */
 class CRM_SmsChat_Page_Chat extends CRM_Core_Page {
 
@@ -37,14 +35,18 @@ class CRM_SmsChat_Page_Chat extends CRM_Core_Page {
     $this->assign('smschatContactId', (int) $contactId);
 
     $region = CRM_Core_Resources::isAjaxMode() ? 'ajax-snippet' : 'html-header';
-    // Bundle shipped in dist/ (built from ui/, committed). Absent until the
-    // Vue milestone lands; the file_exists guard keeps the scaffold
-    // installable and the tab rendering its placeholder meanwhile.
-    if (file_exists(E::path('dist/smschat.js'))) {
-      Civi::resources()->addScriptFile(E::LONG_NAME, 'dist/smschat.js', ['region' => $region]);
+    $bundle = E::path('dist/smschat.js');
+    if (file_exists($bundle)) {
+      $resources = Civi::resources();
+      $resources->addScriptUrl($resources->getUrl(E::LONG_NAME, 'dist/smschat.js', TRUE), ['region' => $region]);
+      $resources->addString(Civi::service('resources.js_strings')->get(E::LONG_NAME, $bundle, 'text/javascript'), E::LONG_NAME);
+      $this->assign('smschatBundleMissing', FALSE);
     }
-    if (file_exists(E::path('dist/smschat.css'))) {
-      Civi::resources()->addStyleFile(E::LONG_NAME, 'dist/smschat.css', ['region' => $region]);
+    else {
+      // dist/ is committed; the bundle is missing only if it was deleted or
+      // left out of a package, or a build failed after clearing dist/.
+      Civi::log()->error('sms_chat: dist/smschat.js is missing, so the SMS Chat tab cannot load. Build it with "cd ui && npm ci && npm run build", or reinstall the extension.');
+      $this->assign('smschatBundleMissing', TRUE);
     }
 
     parent::run();

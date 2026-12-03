@@ -1,0 +1,62 @@
+name: Tests
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+jobs:
+  phpunit:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['8.3', '8.4', '8.5']
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          tools: composer:v2
+          coverage: none
+
+      - name: Lint
+        run: find . -name '*.php' -not -path './vendor/*' -not -path './ui/node_modules/*' -print0 | xargs -0 -n1 php -l > /dev/null
+
+      - name: Install dev dependencies
+        run: composer install --no-interaction --no-progress
+
+      - name: PHPUnit
+        run: vendor/bin/phpunit
+
+  ui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Versions agree
+        run: |
+          v=$(sed -n 's:.*<version>\(.*\)</version>.*:\1:p' info.xml)
+          p=$(node -p "require('./ui/package.json').version")
+          l=$(node -p "require('./ui/package-lock.json').version")
+          [ "$v" = "$p" ] && [ "$v" = "$l" ] || { echo "::error::info.xml $v, ui/package.json $p, ui/package-lock.json $l"; exit 1; }
+
+      - name: Test and build
+        working-directory: ui
+        run: |
+          npm ci
+          npm test
+          npm run build
+
+      # dist/ is committed (composer installs take it from the tag), so it must
+      # match the source.
+      - name: Committed bundle is current
+        run: |
+          [ -z "$(git status --porcelain -- dist)" ] || { git status --porcelain -- dist; echo "::error::dist/ is stale: run 'cd ui && npm run build' and commit it"; exit 1; }
